@@ -42,6 +42,11 @@
 #ifndef NBUF
 #define NBUF 4
 #endif
+/* direct-memory type of our display buffers: 12 (display type), the proven recipe. (On 13.60 type 1 blacked the
+ * screen just like 12 did with the old placement: the cause was where they sat, reghook.c.) */
+#ifndef BUF_MEM_TYPE
+#define BUF_MEM_TYPE 12
+#endif
 #define POLL_MS 30
 #define WAIT_LAUNCH_S 120
 #define WAIT_REG_S 90
@@ -170,6 +175,13 @@ static uintptr_t lib_sym(pid_t pid, const char *const *libs, int nlibs, const ch
     }
     return 0;
 }
+/* resolve an export by its 11-char NID (kernel_dynlib_resolve): firmware-independent, unlike a fixed address */
+static uintptr_t lib_nid(pid_t pid, const char *lib, const char *nid) {
+    uint32_t h = 0;
+    if (kernel_dynlib_handle(pid, lib, &h) != 0 || h == 0)
+        return 0;
+    return (uintptr_t)kernel_dynlib_resolve(pid, h, nid);
+}
 
 #ifdef M2INJ_VERIFY
 /* the one payload (native/one) defines this: 1 = the game's code is the build these addresses are for */
@@ -240,29 +252,47 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
     s.fn_mmap = fmm;
     s.fn_dms = fdms;
     s.fn_avail = fav;
-    /* 13.00: the 6.2 GiB startup allocation goes through a second direct-memory implementation
-     * (GOT slot base+0xa3eb400). Prefer the slot's live resolved value; if it is still lazy (points
-     * at the PLT push sequence), use the stable system-lib address seen in every run. */
+    /* the 6.2 GiB startup allocation goes through a second direct-memory implementation: libSceAmpr's
+     * Q07J7XpvhrU, GOT slot base+0xa3eb400. Prefer the slot's live resolved value; if it is still lazy (points
+     * at the PLT push sequence), resolve the export by NID. (13.00 used a fixed 0x800299610 here, which is
+     * that firmware's library address and wrong on any other.) Unresolved = no second-allocator hook. */
     uint64_t v2 = 0;
     (void)rd(pid, base + 0xa3eb400u, &v2, 8);
-    s.fn_alloc2 = (v2 == 0 || v2 == (uint64_t)(base + 0x8f68c96u)) ? UINT64_C(0x800299610) : v2;
+    s.fn_alloc2 = (v2 == 0 || v2 == (uint64_t)(base + 0x8f68c96u)) ? lib_nid(pid, "libSceAmpr.sprx", "Q07J7XpvhrU") : v2;
+    out("second allocator (libSceAmpr Q07J7XpvhrU): GOT %#lx -> fn %#lx\n", (unsigned long)v2,
+        (unsigned long)s.fn_alloc2);
+#ifndef HOOK2
+    /* the second-allocator hook served the 13.00 backport shim's late allocation; natively the reghook places
+     * everything early, so it is off unless built with -DHOOK2 (its GOT patch then also logs the game's calls) */
+    s.fn_alloc2 = 0;
+#endif
     s.fn_mprotect = fmp;
     s.got2 = base + 0xa3eb400u;
     s.hook2_addr = base + VA_CAVE + 0xC00u;
     s.want_expand = 1;
+#ifdef NO_EXPAND
+    s.want_expand = 0; /* diagnostic: the reghook only forwards the game's own registration */
+#endif
     s.nbuf = NBUF;
     s.buf_bytes = BUF_BYTES;
+    s.buf_mem_type = BUF_MEM_TYPE;
 #ifdef MIRROR_REC
     s.mirror_rec = 1; /* our appended record copies the game's buffer-0 record fields (13.00 diag) */
 #endif
-    /* 13.00: the SetFlip hook (threadblob a_sf, the game's flip thread) allocates the module region +
-     * pool LATE, where it works and doesn't starve the game. So the reghook allocates NOTHING here
-     * (an early direct alloc black-screens, and a big one crashes the game). -DREGHOOK_ALLOC=1 re-enables
-     * the old early pre-alloc. */
-    s.want_mod_region = 0;
-#ifdef REGHOOK_ALLOC
+    /* The reghook stacks the module region + driver pool at the top of direct memory, early, at registration
+     * (reghook.c: only when they stay clear of the game's own run, i.e. with the TileHeap shrunk). That is the
+     * one placement that works natively (13.60): late, the game has taken everything, and a first-fit
+     * allocation anywhere in its run black-screens or crashes it. -DNO_REGHOOK_ALLOC leaves it to the late path
+     * (the 13.00 backport shim's own pool). */
     s.want_mod_region = 1;
+#ifdef NO_REGHOOK_ALLOC
+    s.want_mod_region = 0;
 #endif
+    /* the TileHeap size the game will ask for: the live immediate of its allocation call (eboot 0x85443a2,
+     * movabs rdx, size) - TILEHEAP_ORIG, or less once the one payload has shrunk it */
+    s.tileheap_bytes = TILEHEAP_ORIG;
+    (void)rd(pid, base + 0x85443a4u, &s.tileheap_bytes, 8);
+    out("TileHeap: %ld MiB\n", (long)(s.tileheap_bytes >> 20));
     /* module-region memory: DIRECT of this type (the driver needs GPU-window memory, handoff fix #1);
      * 0xFF = mmap/CPU. 12 = the proven 11.40 recipe and what PS5SX2 uses on this console for CPU-heavy
      * memory and JIT code. 2 (the 13.00-native workaround) is NOT CPU-cached here: under the backport
@@ -273,6 +303,7 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #define MOD_MEM_TYPE 12
 #endif
     s.mod_mem_type = MOD_MEM_TYPE;
+    s.pool_mem_type = MOD_POOL_TYPE;
     if (wr(pid, data, &s, sizeof(s)) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0)
         return 0;
     if (set_got(pid, got, cave) != 0)
@@ -349,7 +380,8 @@ int main(void) {
     out("second-allocator hook: installed %lu got2 %#lx -> hook2 %#lx (fn %#llx, mprotect %#lx)\n",
         (unsigned long)s.h2_installed, (unsigned long)s.got2, (unsigned long)s.hook2_addr,
         (unsigned long long)s.fn_alloc2, (unsigned long)s.fn_mprotect);
-    out("device-memory pool (early, type %d): base %#lx bytes %#lx alloc_rc %#lx map_rc %#lx\n", MOD_POOL_TYPE,
+    out("device-memory pool (early, type %lu): base %#lx bytes %#lx alloc_rc %#lx map_rc %#lx\n",
+        (unsigned long)s.pool_mem_type,
         (unsigned long)s.pool_base, (unsigned long)s.pool_bytes, (unsigned long)(uint64_t)s.pool_alloc_rc,
         (unsigned long)(uint64_t)s.pool_map_rc);
     out("combined registration: count %lu, rc %#lx (%ld)%s%s\n", (unsigned long)s.final_count,

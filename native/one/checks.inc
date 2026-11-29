@@ -1,7 +1,13 @@
 /* checks.inc (included by gta6fg.c) - the safety checks a build for other consoles needs (HANDOFF item 57).
  *  one_verify_game: called by m2inj (M2INJ_VERIFY) the moment the game is linked, BEFORE it writes anything: the
  *    game's code must hash to the build these addresses were made for (fingerprint.h from
- *    native/tools/eboot_fingerprint.py) and the code cave must still be empty. Read-only (mdbg).
+ *    native/tools/eboot_fingerprint.py) and the code cave must still be empty. Two code changes are then made,
+ *    with the game stopped, only after every check passed (each also accepted as already made):
+ *    - PSSR off: the PSSR availability stub returns 0 (the 13.00 backport's change) and the game's cached answer
+ *      of it is cleared (on 13.60 the game has already asked by now), so the game uses the fallback upscaler
+ *      (mode 6) whose motion vectors and depth the frame generation reads, not PSSR (mode 5);
+ *    - TileHeap shrink: every movabs immediate of its size drops by TILEHEAP_SHRINK, so the game leaves room at
+ *      the top of direct memory for the frame generation's buffers, module and GPU pool (reg_shared.h).
  *  tester_dll_ok (ONE_TESTER builds, which carry no Lossless.dll): the player's own Lossless.dll must be in
  *    /data/gta6-lsfg and be the version this was built and tested with. */
 #include "fingerprint.h"
@@ -32,11 +38,61 @@ int one_verify_game(int pid, uintptr_t base) {
         for (size_t i = 0; i < sizeof(buf) && cave_ok; i++)
             cave_ok = buf[i] == (uint8_t)first;
     }
-    const int ok = h == FP_HASH && cave_ok;
-    out("game check: code fingerprint %016lx (expected %016lx), code cave %s -> %s\n", (unsigned long)h,
-        (unsigned long)FP_HASH, cave_ok ? "empty" : "NOT EMPTY",
+    uint64_t pssr = 0;
+    const int pssr_read = rd((pid_t)pid, base + FP_PSSR_VA, &pssr, 8) == 0;
+    const int pssr_ok = pssr_read && (pssr == FP_PSSR_ORIG_HEAD || pssr == FP_PSSR_OFF_HEAD);
+    uint64_t pssr_flag = 0;
+    const int flag_ok = rd((pid_t)pid, base + FP_PSSR_FLAG_VA, &pssr_flag, 8) == 0 && (pssr_flag & 0xfe) == 0;
+    enum { NTH = sizeof(FP_TILEHEAP_SITES) / sizeof(FP_TILEHEAP_SITES[0]) };
+    const uint64_t th_small = (uint64_t)(TILEHEAP_ORIG - TILEHEAP_SHRINK);
+    uint64_t th[NTH];
+    int th_ok = 1, th_orig = 0;
+    for (size_t i = 0; i < NTH; i++) {
+        th_ok = th_ok && rd((pid_t)pid, base + FP_TILEHEAP_SITES[i], &th[i], 8) == 0 &&
+                (th[i] == (uint64_t)TILEHEAP_ORIG || th[i] == th_small);
+        th_orig += th[i] == (uint64_t)TILEHEAP_ORIG;
+    }
+    const int ok = h == FP_HASH && cave_ok && pssr_ok && flag_ok && th_ok;
+    out("game check: code fingerprint %016lx (expected %016lx), code cave %s, PSSR stub %s (answer %s), TileHeap %s"
+        " -> %s\n",
+        (unsigned long)h, (unsigned long)FP_HASH, cave_ok ? "empty" : "NOT EMPTY",
+        !pssr_ok ? "UNKNOWN" : pssr == FP_PSSR_OFF_HEAD ? "off" : "the game's own",
+        !flag_ok ? "UNKNOWN" : pssr_flag & 1 ? "PSSR, cached" : "none cached",
+        !th_ok ? "UNKNOWN" : th_orig ? "the game's own" : "shrunk",
         ok ? "the build this was made for" : "A DIFFERENT BUILD: not touching it");
-    return ok;
+    if (!ok)
+        return 0;
+    uintptr_t at[2 + NTH];
+    uint64_t val[2 + NTH];
+    size_t n = 0;
+    if (pssr == FP_PSSR_ORIG_HEAD) {
+        at[n] = base + FP_PSSR_VA;
+        val[n++] = FP_PSSR_OFF_HEAD;
+    }
+    if (pssr_flag & 1) {
+        at[n] = base + FP_PSSR_FLAG_VA;
+        val[n++] = pssr_flag & ~UINT64_C(0xff);
+    }
+    for (size_t i = 0; i < NTH; i++)
+        if (th[i] != th_small) {
+            at[n] = base + FP_TILEHEAP_SITES[i];
+            val[n++] = th_small;
+        }
+    if (n == 0)
+        return 1;
+    int done = set_ptrs((pid_t)pid, n, at, val) == 0;
+    for (size_t k = 0; k < n && done; k++) {
+        uint64_t now = 0;
+        done = rd((pid_t)pid, at[k], &now, 8) == 0 && now == val[k];
+    }
+    if (!done) {
+        out("game check: could not make the code changes (PSSR off, TileHeap shrink): not touching the game further. "
+            "Close it before it gets further.\n");
+        return 0;
+    }
+    out("game check: PSSR off, TileHeap %ld -> %ld MiB (%zu code changes)\n", (long)(TILEHEAP_ORIG >> 20),
+        (long)(th_small >> 20), n);
+    return 1;
 }
 
 #if ONE_TESTER

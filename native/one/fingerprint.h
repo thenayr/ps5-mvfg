@@ -3,11 +3,16 @@
 static const struct { uint32_t va, len; } FP_REGIONS[] = {
     {0x8f678e0, 0x10}, /* RegisterBuffers2 PLT stub (m2inj's hook) */
     {0x8f69210, 0x10}, /* SetFlip PLT stub (m3b3c's hook) */
-    {0x8f67550, 0x10}, /* the PSSR availability check the backport patched */
+    {0x8f67558, 0x8}, /* the PSSR availability check's PLT stub, its last 8 bytes (the first 8 are checked apart) */
     {0x2afbfc0, 0x100}, /* the fallback upscaler's constructor */
     {0x62e8200, 0xe00}, /* the upscaler's shader-slot setup */
     {0x62eae60, 0x800}, /* the upscaler's apply (mvview's hook, the world wait) */
 };
-#define FP_HASH 0xf0dbef4206a1328cull
+#define FP_HASH 0x7fa4caf7e90ffc0aull
 #define FP_CAVE_VA 0x8f6a000u
 #define FP_CAVE_LEN 0x2000u /* must read as one repeated byte */
+#define FP_PSSR_VA 0x8f67550u
+#define FP_PSSR_ORIG_HEAD 0x06680148330a25ffull /* first 8 bytes, little-endian: jmp [GOT]; push */
+#define FP_PSSR_OFF_HEAD 0x0668014833c3c031ull /* the same with xor eax,eax; ret over its first 3 bytes */
+#define FP_PSSR_FLAG_VA 0xe0e7650u /* the game's cached answer of the stub (1 = PSSR), cleared to 0 */
+static const uint32_t FP_TILEHEAP_SITES[] = {0xc7a3e1, 0xc7a627, 0x148f3b7, 0x64a230e, 0x67a2cf2, 0x8480de4, 0x84811d7, 0x85443a4, 0x8b032ec, 0x8b03968}; /* movabs imm64 = 0x185c00000 */

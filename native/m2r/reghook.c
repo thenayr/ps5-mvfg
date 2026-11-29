@@ -55,21 +55,13 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         typedef int32_t (*alloc_t)(int64_t, int64_t, uint64_t, uint64_t, int32_t, int64_t *);
         typedef int32_t (*map_t)(void **, uint64_t, int32_t, int32_t, int64_t, uint64_t);
         uint64_t n = s->nbuf > 6 ? 6 : s->nbuf;
-        for (uint64_t i = 0; i < n; i++) {
-            int64_t phys = 0;
-            s->alloc_rc[i] = ((alloc_t)s->fn_alloc)(0, 0x380000000LL, s->buf_bytes, 0x20000, 12, &phys);
-            s->buf_phys[i] = (uint64_t)phys;
-            if (s->alloc_rc[i] == 0) {
-                void *v = 0;
-                s->map_rc[i] = ((map_t)s->fn_map)(&v, s->buf_bytes, 0x33, 0, phys, 0x20000);
-                s->buf_virt[i] = (uint64_t)(uintptr_t)v;
-            }
-        }
-        /* ---- 13.00: place our direct memory at the TOP of [0, dms) ----
-         * The game later allocates one contiguous 0x185c00000 (6228 MiB) WC_GARLIC block with
-         * searchStart 0 / searchEnd dms (eboot 0x894439d). Its own blocks end at 0x190e00000, so any
-         * allocation in the middle splits that run and the game aborts (int 0x41 -> SIGBUS). We
-         * measure dms here, keep GAME_LOW_END + GAME_BIG_REQ free below us, and take the top. */
+        /* ---- our direct memory goes at the TOP of [0, dms), stacked downwards ----
+         * The game's own blocks are placed first-fit from 0 (allocmon, 13.60): type-11 blocks up to GAME_LOW_END,
+         * then the TileHeap (GAME_BIG_REQ, one contiguous WC_GARLIC block, int 0x41 if it fails), then a
+         * GAME_MID_BLOCK block, then a 13 MiB one. Anything of ours in that run pushes a later block out and the
+         * game stalls (black screen after the splash) or dies in System Init (SIGBUS). So, from dms down: our
+         * display buffers, the module region, the driver pool - the pool sized to what stays free above the
+         * game's total plus TOP_MARGIN. */
         typedef int64_t (*dms_t)(void);
         typedef int32_t (*avail_t)(int64_t, int64_t, uint64_t, uint64_t *, int64_t *);
         int64_t dms = s->fn_dms ? ((dms_t)s->fn_dms)() : 0;
@@ -81,35 +73,35 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
             s->avail_size = asz;
             s->avail_phys = aphys;
         }
-        const int64_t region_bytes = MOD_REGION_BYTES;
-        /* module region: the very top of the direct range (above the game's 13 MiB block spot) */
-        int64_t region_top = dms > 0 ? dms : MOD_SEARCH_END;
-        int64_t region_start = (region_top - region_bytes) & ~(int64_t)0x1fffff;
-        /* driver pool: just below the game's fixed top block at GAME_TOP_BLOCK, so that spot and the
-         * 6,236 MiB type-1 run below stay free */
-        int64_t pool_top;
-        int64_t pool_max;
-        if (dms > GAME_TOP_BLOCK + (int64_t)0x1000000) {
-            pool_top = GAME_TOP_BLOCK;
-            pool_max = GAME_TOP_BLOCK - GAME_LOW_END - GAME_BIG_REQ - TOP_MARGIN;
-        } else if (dms > 0) {
-            pool_top = dms;
-            pool_max = dms - (GAME_LOW_END + GAME_BIG_REQ) - TOP_MARGIN;
-        } else {
-            /* no getter: keep the old middle-of-the-range probe window (diagnostic only) */
-            pool_top = MOD_SEARCH_END;
-            pool_max = 0x14000000;
+        const int64_t game_end = GAME_LOW_END + s->tileheap_bytes + GAME_MID_BLOCK + GAME_TOP_BLOCK_BYTES;
+        const int64_t top = dms > game_end ? dms : MOD_SEARCH_END;
+        const int64_t bufs_bytes = (int64_t)((n * s->buf_bytes + 0x1fffff) & ~UINT64_C(0x1fffff));
+        const int64_t buf_lo = (top - bufs_bytes) & ~(int64_t)0x1fffff, buf_hi = top;
+        for (uint64_t i = 0; i < n; i++) {
+            int64_t phys = 0;
+            s->alloc_rc[i] = ((alloc_t)s->fn_alloc)(buf_lo, buf_hi, s->buf_bytes, 0x20000, (int32_t)s->buf_mem_type, &phys);
+            s->buf_phys[i] = (uint64_t)phys;
+            if (s->alloc_rc[i] == 0) {
+                void *v = 0;
+                s->map_rc[i] = ((map_t)s->fn_map)(&v, s->buf_bytes, 0x33, 0, phys, 0x20000);
+                s->buf_virt[i] = (uint64_t)(uintptr_t)v;
+            }
         }
-        int64_t pool_want = (int64_t)MOD_POOL_BYTES;
-        if (pool_want > pool_max)
-            pool_want = pool_max & ~(int64_t)0x1fffff;
+        const int64_t region_bytes = MOD_REGION_BYTES;
+        const int64_t region_start = (buf_lo - region_bytes) & ~(int64_t)0x1fffff;
+        const int64_t pool_top = region_start;
+        int64_t pool_want = pool_top - game_end - TOP_MARGIN;
+        if (pool_want > (int64_t)MOD_POOL_BYTES)
+            pool_want = (int64_t)MOD_POOL_BYTES;
+        pool_want &= ~(int64_t)0x1fffff;
         if (pool_want < 0)
             pool_want = 0;
-        int64_t pool_start = (pool_top - pool_want) & ~(int64_t)0x1fffff;
-        if (pool_start < 0)
-            pool_start = 0;
-        s->top_use = (uint64_t)(region_bytes + pool_want);
-        if (s->want_mod_region && s->mod_mem_type != 0xFF) {
+        const int64_t pool_start = pool_top - pool_want;
+        s->top_use = (uint64_t)(top - pool_start);
+        /* the module region and pool only when they stay clear of the game's run (TileHeap shrunk); otherwise the
+         * loader falls back to its late allocation */
+        const int region_ok = s->want_mod_region && region_start >= game_end + TOP_MARGIN;
+        if (region_ok && s->mod_mem_type != 0xFF) {
             int64_t phys = 0;
             s->mod_alloc_rc = ((alloc_t)s->fn_alloc)(region_start, region_start + region_bytes, MOD_REGION_BYTES,
                                                      0x20000, (int32_t)s->mod_mem_type, &phys);
@@ -121,7 +113,7 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
                     s->mod_region_bytes = MOD_REGION_BYTES;
                 }
             }
-        } else if (s->want_mod_region && s->fn_mmap) {
+        } else if (region_ok && s->fn_mmap) {
             typedef void *(*mmap_t)(void *, uint64_t, int, int, int, int64_t);
             void *m = ((mmap_t)s->fn_mmap)(0, MOD_REGION_BYTES, 0x3, 0x1002, -1, 0); /* RW, PRIVATE|ANON */
             if (m != (void *)-1 && m != 0) {
@@ -133,11 +125,11 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
                 s->mod_alloc_rc = -1;
             }
         }
-        if (s->want_mod_region) {
+        if (region_ok) {
             if (pool_want > 0) {
                 int64_t pphys = 0;
                 s->pool_alloc_rc = ((alloc_t)s->fn_alloc)(pool_start, pool_start + pool_want, (uint64_t)pool_want,
-                                                          0x200000, MOD_POOL_TYPE, &pphys);
+                                                          0x200000, (int32_t)s->pool_mem_type, &pphys);
                 if (s->pool_alloc_rc == 0) {
                     void *v = 0;
                     s->pool_map_rc = ((map_t)s->fn_map)(&v, (uint64_t)pool_want, 0x33, 0, pphys, 0x200000);
@@ -156,7 +148,12 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         uint64_t data, meta, r0, r1;
     };
 
-    if (s->want_expand && s->alloc_done && !s->expanded && attr) {
+    /* 13.60: the game registers its set a second time (seen_calls 2, same handle, index 0, count 2), which drops
+     * ours with it (the module's flips of 2..5 then fail INVALID_INDEX) - so every registration of the same shape
+     * gets ours appended again, at the same indices */
+    const int same_shape =
+        !s->expanded || (start_index + count == s->our_start && count + s->nbuf == s->final_count);
+    if (s->want_expand && s->alloc_done && same_shape && attr) {
         /* Register the game's buffers AND ours in the game's own single call: copy the game's records, append ours,
          * and call RegisterBuffers2 once with the larger count. This is the normal multi-buffer path (not a second
          * registration), so the system accepts it. */
@@ -190,9 +187,11 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         s->final_count = gc + n;
         s->game_rc = rc;
         if (rc == 0) {
+            s->reexpands += s->expanded;
             s->expanded = 1;
             return (uint64_t)(int64_t)rc;
         }
+        s->expanded = 0;
         /* Combined call failed: fall back to the game's own call so the game still has its buffers. */
         s->fallback = 1;
     }
@@ -237,11 +236,11 @@ hook2(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
         s->h2_n++;
     }
     s->h2_seq++;
-    /* The 6.2 GiB block has just been placed on the game's main thread - the one context where
-     * direct-memory allocation works (the flip thread gets ENOMEM even with GiB free). Take the
-     * module region + a conservative pool now, below the big block's run, and let the game's later
-     * type-11 blocks use the rest. */
-    if (rc == 0 && c == UINT64_C(0x185c00000) && !s->late_done) {
+    /* The TileHeap has just been placed on the game's main thread - the one context where direct-memory allocation
+     * works (the flip thread gets ENOMEM even with GiB free). Under the 13.00 backport shim (its own pool) the module
+     * region + pool were taken here; natively they are already stacked at the top by the reghook (reg_entry), and a
+     * first-fit allocation here would land in the game's own run, so this only runs when nothing was taken early. */
+    if (rc == 0 && (int64_t)c == s->tileheap_bytes && !s->late_done && !s->mod_region) {
         s->late_done = 1;
         typedef int32_t (*alloc_t)(int64_t, int64_t, uint64_t, uint64_t, int32_t, int64_t *);
         typedef int32_t (*map_t)(void **, uint64_t, int32_t, int32_t, int64_t, uint64_t);
@@ -262,7 +261,7 @@ hook2(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
             }
             int64_t pphys = 0;
             s->pool_alloc_rc = ((alloc_t)s->fn_alloc)(0, search_end, (uint64_t)0x40000000 /* 1 GiB */, 0x200000,
-                                                      MOD_POOL_TYPE, &pphys);
+                                                      (int32_t)s->pool_mem_type, &pphys);
             if (s->pool_alloc_rc == 0) {
                 void *v = (void *)(uintptr_t)UINT64_C(0x8002000000);
                 s->pool_map_rc = ((map_t)s->fn_map)(&v, 0x40000000, 0x33, 0, pphys, 0x200000);

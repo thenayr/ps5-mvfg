@@ -4,8 +4,15 @@
 set -euo pipefail
 export PS5_PAYLOAD_SDK=${PS5_PAYLOAD_SDK:-$HOME/ps5sx2-build/deps/sdk285}
 SDK=$PS5_PAYLOAD_SDK
-NAT=$HOME/ps2wt/leave192/ps5/proto/native
+# NAT = a tree with tooling/prospero-clang18 and tooling/native/{app_crt.cpp,app_cpp_runtime.cpp,ps5-pie.ld}: the
+# owner's, or a checkout of github.com/mihawk-99/PS5_Vulkan (same layout). EHFRAME_LD: the owner's orbis-shims copy,
+# else this directory's ehframe.ld.
+NAT=${NAT:-$HOME/ps2wt/leave192/ps5/proto/native}
 HERE_ORBIS=$HOME/ps2wt/leave192/ps5/coreorbis
+if [ -z "${EHFRAME_LD:-}" ]; then
+  if [ -f "$HERE_ORBIS/orbis-shims/ehframe.ld" ]; then EHFRAME_LD="$HERE_ORBIS/orbis-shims/ehframe.ld"
+  else EHFRAME_LD="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ehframe.ld"; fi
+fi
 CC="$NAT/tooling/prospero-clang18"
 LLD=${LLD:-ld.lld-18}
 OBJCOPY=${OBJCOPY:-llvm-objcopy-18}
@@ -16,7 +23,7 @@ VK_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/driver/prebuilt"
 if [ -z "${VK:-}" ]; then
   if [ -d "$HOME/drv-203/ps5vk-133r57b-dbg/lib" ]; then VK="$HOME/drv-203/ps5vk-133r57b-dbg"; else VK="$VK_REPO"; fi
 fi
-VULKAN_INC=$HOME/build-328/3rdparty/vulkan/include
+VULKAN_INC=${VULKAN_INC:-$HOME/build-328/3rdparty/vulkan/include}
 LSFG_DIR=/tmp/lsfg-src
 HERE="/tmp"
 MAP="/tmp/g6-module.map"
@@ -47,6 +54,8 @@ sh "$CC" $CFLAGS -c "$HERE/emutls_simple.cpp" -o "$O/emutls_simple.o" 2>&1 | gre
 echo "=== compile app_crt + app_cpp_runtime (full C++ runtime init) ==="
 sh "$CC" $CFLAGS -c "$NAT/tooling/native/app_crt.cpp" -o "$O/app_crt.o" 2>&1 | grep -v 'no version' || true
 sh "$CC" $CFLAGS -c "$NAT/tooling/native/app_cpp_runtime.cpp" -o "$O/app_cpp_runtime.o" 2>&1 | grep -v 'no version' || true
+# ps5_fp_ieee (weak) for SDKs without it: PS5_Vulkan's app_crt.cpp references it
+sh "$CC" -O2 -fPIC -c "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fp_ieee.c" -o "$O/fp_ieee.o" 2>&1 | grep -v 'no version' || true
 
 echo "=== pie link ==="
 # the driver's vkGetInstanceProcAddr (a function) collides with our VKLoader's function pointer of the same name;
@@ -56,12 +65,15 @@ cp "$VK/lib/libps5vk.ps5.a" "$O/driver/libps5vk.ps5.a"
 "$OBJCOPY" --redefine-sym vkGetInstanceProcAddr=ps5vk_driver_vkGetInstanceProcAddr "$O/driver/libps5vk.ps5.a"
 
 STUBS=$(find "$SDK/target/lib" -maxdepth 1 -name '*.so' ! -name 'libScePosixForWebKit.so' ! -name 'libSceGLSlimVSH.so' | sort)
+# -z nodynamic-undefined-weak: optional hooks nobody defines (the driver's weak ps5vk_log_hook) resolve to NULL here
+# instead of becoming imports no SDK stub exports (ps5-native-tool refuses those)
 # shellcheck disable=SC2086
-"$LLD" -m elf_x86_64 -pie -z max-page-size=0x4000 -mllvm -emulated-tls --hash-style=gnu \
-  -T "$NAT/tooling/native/ps5-pie.ld" -T "$HERE_ORBIS/orbis-shims/ehframe.ld" --eh-frame-hdr \
+"$LLD" -m elf_x86_64 -pie -z max-page-size=0x4000 -z nodynamic-undefined-weak -mllvm -emulated-tls --hash-style=gnu \
+  -T "$NAT/tooling/native/ps5-pie.ld" -T "$EHFRAME_LD" --eh-frame-hdr \
   --version-script "$MAP" -e module_start --no-dynamic-linker \
   -o "$O/llvm-pie.elf" \
   "$O/emutls_simple.o" "$O/lsfg_test.o" "$O/heap.o" "$O/VKLoader.o" "$O/vk_mem_alloc.o" "$O/app_crt.o" "$O/app_cpp_runtime.o" \
+  "$O/fp_ieee.o" \
   "$O"/lossless_dll.o "$O"/lsfg_alpha.o "$O"/lsfg_backend.o "$O"/lsfg_beta.o "$O"/lsfg_chain.o \
   "$O"/lsfg_common.o "$O"/lsfg_delta.o "$O"/lsfg_gamma.o "$O"/lsfg_generate.o "$O"/lsfg_mipmaps.o \
   "$O"/lsfg_shaders.o "$O"/lsfg_translate.o "$O"/lsfg_vk.o \

@@ -11,31 +11,28 @@
  * so the loader never has to allocate it late from a spawned thread (which EAGAINs on 13.00 despite
  * free memory - a late/thread-context failure). 32 MiB covers the ~21 MB module with margin. */
 #define MOD_REGION_BYTES UINT64_C(0x2000000)
-/* 13.00: a big direct-memory pool the reghook maps early (where big maps work) for the driver's device
- * memory. 1.25 GiB covers LSFG's ~1 GB. type 12 = GPU host-visible (the driver's proven 11.40 type). */
-#define MOD_POOL_BYTES UINT64_C(0x40000000)
-/* 13.00: our allocations must NOT sit in the middle of the direct range. The game's startup makes
- * ONE contiguous allocation of 0x185c00000 (6228 MiB, type 1 WC_GARLIC) with
- * searchStart=0 / searchEnd=sceKernelGetDirectMemorySize(); eboot 0x894439d..0x89443cc, which aborts
- * (int 0x41) when the allocator cannot find a 6228 MiB run. The game's own blocks end at
- * 0x190e00000, so anything we take in between splits that run. The reghook now measures dms and
- * places us at the TOP of [0, dms): pool just below dms, module region just below the pool. The
- * fallback below is only used if the getter is unavailable. */
+/* the driver's device-memory pool, mapped early by the reghook: up to 1.25 GiB (LSFG's bring-up needs ~1 GB),
+ * capped by what stays free above the game (reghook.c). type 12 = GPU host-visible (the driver's proven type). */
+#define MOD_POOL_BYTES UINT64_C(0x50000000)
+/* The game's direct-memory map (allocmon, 13.60 native; the same addresses as 13.00): first-fit from 0, type-11
+ * blocks up to GAME_LOW_END, then the TileHeap - ONE contiguous WC_GARLIC block of TILEHEAP_ORIG bytes (eboot
+ * 0x85443a2, int 0x41 when it fails) - then a GAME_MID_BLOCK block (its call is not in allocmon's log: the gap it
+ * fills), then a 13 MiB type-11 block. That ends at 0x34ce00000 of dms 0x355600000: 136 MiB free, too little for
+ * the driver pool. So the payload shrinks the TileHeap by TILEHEAP_SHRINK (its peak use measured in the world:
+ * 4.2 GiB of 6.1) and the reghook stacks our memory from dms down (reghook.c). Anything of ours inside the game's
+ * run pushes one of its later blocks out: black screen after the splash, or SIGBUS in System Init.
+ * reg_shared.tileheap_bytes carries the TileHeap size the game will actually ask for. */
 #define MOD_SEARCH_START INT64_C(0x200000000) /* fallback: no dms getter */
 #define MOD_SEARCH_END INT64_C(0x340000000)
-/* what the game needs to keep below our top block: its ~6414 MiB of type-11 blocks ending at
- * 0x190e00000 plus the single 0x185c00000 (6228 MiB) type-1 block */
 #define GAME_LOW_END INT64_C(0x190e00000)
-#define GAME_BIG_REQ INT64_C(0x185c00000)
-/* The game always puts its 13 MiB type-11 block at 0x34c200000 (13,506 MiB) — the live allocmon
- * map shows it there on every run, and that spot must stay free: when our pool covered it, the block
- * fell into the 6,236 MiB type-1 run and the game's 6.2 GiB allocation failed by exactly 13 MiB.
- * We keep [GAME_TOP_BLOCK, dms) for the game, and put our pool just below GAME_TOP_BLOCK. */
-#define GAME_TOP_BLOCK INT64_C(0x34c200000)
-/* keep this much of the big run unused below our pool, so the 6,236 MiB block and the remaining
- * small type-11 blocks always have room */
+#define TILEHEAP_ORIG INT64_C(0x185c00000)
+#define TILEHEAP_SHRINK INT64_C(0x60000000) /* 1536 MiB */
+#define GAME_MID_BLOCK INT64_C(0x35800000)
+#define GAME_TOP_BLOCK_BYTES INT64_C(0xd00000)
+/* keep this much unused above the game's total: it allocates more after its boot blocks (outside allocmon's log).
+ * Runs that left it 130 MiB or less stalled at boot (black screen); 136 (nothing of ours) and 1288 MiB worked. */
 #ifndef TOP_MARGIN
-#define TOP_MARGIN INT64_C(0x8000000) /* 128 MiB */
+#define TOP_MARGIN INT64_C(0x10000000) /* 256 MiB */
 #endif
 /* type 12 = display/host-visible direct memory: the type that actually allocates on 13.00 after the
  * game's big block (type 0 WB_ONION returns EAGAIN from the same thread and range). The 11.40 driver
@@ -124,4 +121,13 @@ struct reg_shared {
         uint64_t avail_size;
         int64_t avail_phys;
     } h2[64];
+    /* direct-memory type of our appended display buffers (set by m2inj, BUF_MEM_TYPE). Appended: earlier offsets
+     * stay. */
+    uint64_t buf_mem_type;
+    /* the TileHeap size the game will ask for (m2inj: TILEHEAP_ORIG, less TILEHEAP_SHRINK once applied) */
+    int64_t tileheap_bytes;
+    /* direct-memory type of the driver pool (set by m2inj, MOD_POOL_TYPE) */
+    uint64_t pool_mem_type;
+    /* registrations after the first that got our buffers appended again (13.60 registers its set twice) */
+    uint64_t reexpands;
 };

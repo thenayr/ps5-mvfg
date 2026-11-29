@@ -46,4 +46,4 @@ rm -f "$HERE/$OUT"
   2>&1 | grep -v 'no version information' || true
 test -s "$HERE/$OUT" || { echo "BUILD FAILED: $OUT"; exit 1; }
 if [ "$TESTER" = 1 ]; then python3 "$HERE/scrub.py" --check "$HERE/$OUT" "$(whoami)" || { rm -f "$HERE/$OUT"; exit 1; }; fi
-echo "$OUT $(sha256sum "$HERE/$OUT" | cut -c1-8) ($(stat -c %s "$HERE/$OUT") bytes); module $(sha256sum "$VKBIN" | cut -c1-8)"
+echo "$OUT $(sha256sum "$HERE/$OUT" | cut -c1-8) ($(wc -c < "$HERE/$OUT" | tr -d ' ') bytes); module $(sha256sum "$VKBIN" | cut -c1-8)"

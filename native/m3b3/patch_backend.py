@@ -1,6 +1,6 @@
-import os
 import re
-src = os.path.expanduser("~/build-328/ps5/coreorbis/orbis-shims/lsfg/lsfg_backend.cpp")
+# the copy setup.sh staged from LSFG_REF (the owner's checkout or third_party/lsfg-vk)
+src = "/tmp/lsfg-src/lsfg_backend.cpp"
 text = open(src).read()
 
 # declare the marker at the top of the Create function's namespace (after #include block)
