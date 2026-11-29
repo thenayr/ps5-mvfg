@@ -10,7 +10,8 @@
 //
 // passes: 0 snap, 1 prep (3x3 nearest-depth dilation; clears), 2 scatter keys (B's texels to time t, 2x2 footprint,
 // atomicMax of depth: the nearest wins), 3 scatter motion (the winners), 4 pyramid down (farthest valid child),
-// 5 pyramid up (holes take the parent), 6 resolve (4K: two bilinear fetches, A-depth visibility, HUD keep).
+// 5 pyramid up (holes take the parent), 6 resolve (4K: two bilinear fetches, A-depth visibility, HUD keep),
+// 7 HUD check (one invocation, before the resolves: is the minimap / compass up? -> tags.tag[3]).
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -170,13 +171,17 @@ void main()
     if (p.w > 0.5)
         imageStore(fine, o, vec4(p.xyz, 1.0));
 }
-#elif PASS == 6 // ---------------- resolve: the generated frame at time t, at 4K ----------------
+#elif PASS == 6 || PASS == 7 // ---------------- resolve: the generated frame at time t, at 4K (7: its HUD check) -------
 layout(set = 0, binding = 0) uniform sampler2D frameA; // frame j-1 (t = 0)
 layout(set = 0, binding = 1) uniform sampler2D frameB; // frame j   (t = 1)
 layout(set = 0, binding = 2, rgba16f) uniform readonly image2D lvl0; // motion at time t, holes filled
 layout(std430, set = 0, binding = 3) readonly buffer Keys { uint k[]; } keys;
 layout(std430, set = 0, binding = 4) readonly buffer Snap { uvec2 px[]; } snap;
+#if PASS == 7
+layout(std430, set = 0, binding = 5) buffer Tags { uint tag[4]; } tags;
+#else
 layout(std430, set = 0, binding = 5) readonly buffer Tags { uint tag[4]; } tags;
+#endif
 layout(set = 0, binding = 6, rgba8) uniform writeonly image2D outImg;
 float metres(float d) { return d > 0.0 ? NEAR / d : 1e5; }
 /* HDR output: the game's display buffers are then 2:10:10:10 packed words, not four bytes. The frame images stay
@@ -216,8 +221,101 @@ vec4 bytes(vec3 c, float a)
     const uint w = v.r | (v.g << 10) | (v.b << 20) | (uint(clamp(a + 0.5, 0.0, 3.0)) << 30);
     return vec4(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u), float(w >> 24)) / 255.0;
 }
+/* Is the HUD overlay up? (owner 2026-11-29: with the HUD hidden - dynamic minimap, compass off - the fixed boxes kept
+ * the scene under them at the game's own rate, a juddering box while turning.) 4K places from 13.60 HDR screenshots
+ * 20261129_141953 / _142009 (minimap up / faded) and _142419 / _142452 (compass on / off).
+ * The minimap panel (x 64..667, y 1767..2104, corners of radius ~30) is opaque to the scene (regressing its pixels on
+ * the no-map shot's: slope 0.00-0.01) with a 3-pixel light rim: 16 points on its top edge (row 1769), 10 on its left
+ * (column 65), a light neutral grey (lowest channel 113-120, the channels within 6) brighter than the panel just
+ * inside it (6 pixels in: +1..+16 on the screenshot's map, 21 of the 26 points at least +4). A rim point votes when it
+ * is that grey in B, that much brighter than its inside, and unchanged from A to B. That alone also passed on plain
+ * grey sidewalks (owner 2026-11-29: the box came on running over some, which barely change from frame to frame, the
+ * grey test was for dark asphalt at night), so the scene just outside each point (11 pixels out) must be seen moving
+ * too: rim still while the world around it moves = up; few rim votes = down; anything else (a still or plain scene)
+ * keeps the last answer. */
+bool rim_px(ivec2 q, ivec2 in_)
+{
+    const vec3 a = fetch(frameA, q).rgb, b = fetch(frameB, q).rgb;
+    const vec3 d = abs(a - b);
+    const float lo = min(b.r, min(b.g, b.b)), hi = max(b.r, max(b.g, b.b));
+    const vec3 i = fetch(frameB, in_).rgb;
+    return max(d.r, max(d.g, d.b)) < 6.0 && lo > 80.0 && hi - lo < 12.0 &&
+           (b.r + b.g + b.b) - (i.r + i.g + i.b) >= 12.0;
+}
+bool moving_px(ivec2 q)
+{
+    const vec3 d = abs(fetch(frameA, q).rgb - fetch(frameB, q).rgb);
+    return max(d.r, max(d.g, d.b)) >= 6.0;
+}
+/* on the minimap panel's rounded rectangle, grown by `grow` pixels */
+bool on_minimap(vec2 q, float grow)
+{
+    return distance(q, clamp(q, vec2(94.0, 1797.0), vec2(638.0, 2075.0))) <= 30.5 + grow;
+}
+/* The compass bar itself is see-through (the sky 15 units darker), but its centre marker is opaque: a black ring
+ * (radius 16-19 around 1920,70, 2-3 pixels thick) filled with flat grey (72-74). Up = in A or B, each of four radii
+ * (left, right, down, up) crossing something black (lowest of six points at radius 15-20 below 12) and the fill's
+ * four points one flat grey clearly brighter - a signature no scene draws there. A radius scan, not single ring
+ * points (owner 2026-11-29: the compass box never came on with single points, a pixel off the ring reads 74-123).
+ * Fill points off the arrow inside, in case it turns. */
+const ivec2 DIRS[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, 1), ivec2(0, -1));
+const ivec2 FILL[4] = ivec2[4](ivec2(1908, 70), ivec2(1932, 70), ivec2(1920, 84), ivec2(1920, 56));
+bool compass_in(sampler2D s)
+{
+    float rmax = 0.0, flo = 1e9, fhi = 0.0;
+    for (int d = 0; d < 4; ++d)
+    {
+        float dark = 1e9;
+        for (int i = 15; i <= 20; ++i)
+        {
+            const vec3 v = fetch(s, ivec2(1920, 70) + DIRS[d] * i).rgb;
+            dark = min(dark, max(v.r, max(v.g, v.b)));
+        }
+        rmax = max(rmax, dark);
+        const vec3 f = fetch(s, FILL[d]).rgb;
+        flo = min(flo, min(f.r, min(f.g, f.b)));
+        fhi = max(fhi, max(f.r, max(f.g, f.b)));
+    }
+    return rmax < 12.0 && flo > rmax + 25.0 && fhi - flo < 12.0;
+}
+/* Both answers are the same for the whole frame, so pass 7 works them out once per block, in one invocation (~110
+ * fetches), and leaves them in tags.tag[3] for both resolves: (block << 2) | HUD_MAP | HUD_COMPASS. Owner 2026-11-29:
+ * every pixel near the boxes testing all the points itself stuttered the game; sharing the work through workgroup
+ * shared memory instead left the boxes always on, then randomly on / the compass box never, in the game (shared memory
+ * there did not behave as the offline checks of these tests on the screenshots said it should). */
+const uint HUD_MAP = 1u, HUD_COMPASS = 2u;
+#if PASS == 7
 void main()
 {
+    if (gl_GlobalInvocationID.x != 0u || gl_GlobalInvocationID.y != 0u)
+        return;
+    uint n = 0u, around = 0u;
+    for (int i = 0; i < 16; ++i)
+    {
+        const int x = 110 + 34 * i;
+        n += rim_px(ivec2(x, 1769), ivec2(x, 1775)) ? 1u : 0u;
+        around += moving_px(ivec2(x, 1758)) ? 1u : 0u;
+    }
+    for (int i = 0; i < 10; ++i)
+    {
+        const int y = 1810 + 28 * i;
+        n += rim_px(ivec2(65, y), ivec2(71, y)) ? 1u : 0u;
+        around += moving_px(ivec2(54, y)) ? 1u : 0u;
+    }
+    const uint old = tags.tag[3];
+    const bool was_up = (old >> 2) == ((pc.seq - 1u) & 0x3fffffffu) && (old & HUD_MAP) != 0u;
+    const bool map = n >= 13u && around >= 6u ? true : (n <= 5u ? false : was_up);
+    const bool compass = compass_in(frameA) || compass_in(frameB);
+    tags.tag[3] = (pc.seq << 2) | (map ? HUD_MAP : 0u) | (compass ? HUD_COMPASS : 0u);
+}
+#else
+void main()
+{
+    /* pass 7's answer for this block (another block's, or none: no boxes) */
+    const uint hud = tags.tag[3];
+    const bool fresh = (pc.hud_mask & 1u) != 0u && (hud >> 2) == (pc.seq & 0x3fffffffu);
+    const bool map_up = fresh && (hud & HUD_MAP) != 0u;
+    const bool compass_up = fresh && (hud & HUD_COMPASS) != 0u;
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     const ivec2 osz = imageSize(outImg);
     if (p.x >= osz.x || p.y >= osz.y)
@@ -263,8 +361,22 @@ void main()
         const float zA = metres(dA), zP = metres(v.z);
         visA = zA > zP * 0.97 - 0.05 && zA < zP * 1.3 + 1.0;
     }
-    const bool visB = !hole && inB;
-    const float wA = (visA && visB) ? 1.0 - pc.t : (visA ? 1.0 : (visB ? 0.0 : 1.0 - pc.t));
+    bool visB = !hole && inB;
+    /* the world next to the minimap (owner 2026-11-29 videos: white speckles, then a second panel offset down-left,
+     * along its edges once the box shrank to the panel): a warped sample that lands on the panel carries the panel's
+     * colours, so it gets no weight even when the other sample is a hole or hidden; when both land there, the nearer
+     * real frame below. Two pixels grown for the bilinear footprint. */
+    bool panelA = false, panelB = false;
+    if (map_up && (on_minimap(qA, 2.0) || on_minimap(qB, 2.0)))
+    {
+        panelA = on_minimap(qA, 2.0);
+        panelB = on_minimap(qB, 2.0);
+        visA = visA && !panelA;
+        visB = visB && !panelB;
+    }
+    float wA = (visA && visB) ? 1.0 - pc.t : (visA ? 1.0 : (visB ? 0.0 : 1.0 - pc.t));
+    if (panelA != panelB)
+        wA = panelA ? 0.0 : 1.0;
     vec4 o = cA * wA + cB * (1.0 - wA);
     /* the HUD: the same at the same place in A and B while the scene moves under it -> keep it in place */
     const vec4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
@@ -283,17 +395,22 @@ void main()
         if (du < 0.25 * dw && du < 24.0 && dw > 48.0)
             o = a0 * (1.0 - pc.t) + b0 * pc.t;
     }
-    /* the HUD's fixed overlays, never interpolated (owner 2026-11-28: the minimap still ghosted looking left/right -
-     * it is SEE-THROUGH, so the world moves under the map and no per-pixel rule can tell them apart): the nearer real
-     * frame, so the map updates at the game's own rate, sharp. 4K rectangles from capture-20261128-183039 and
-     * calib-20261128-182035: the minimap with its icons (bottom left) and the compass bar (top centre). */
+    if (panelA && panelB)
+        o = pc.t < 0.5 ? a0 : b0;
+    /* the HUD's fixed overlays, never interpolated while they are up (owner 2026-11-28: the minimap still ghosted
+     * looking left/right - its map moves, so no per-pixel rule can tell it from the world): the nearer real frame, so
+     * the map updates at the game's own rate, sharp. The minimap box is its panel's own rounded rectangle (owner
+     * 2026-11-29: the old 40..720 x 1720..2150 box showed the juddering scene in a strip around the panel); the blips
+     * on its rim stick out of it and get the per-pixel rules above. The compass box (top centre) from
+     * capture-20261128-183039 and calib-20261128-182035: its bar is see-through, so it covers the letters and blips. */
     if ((pc.hud_mask & 1u) != 0u)
     {
-        const bool minimap = p.x >= 40 && p.x < 720 && p.y >= 1720 && p.y < 2150;
+        const bool minimap = on_minimap(c, 0.0);
         const bool compass = p.x >= 1320 && p.x < 2520 && p.y >= 30 && p.y < 170;
-        if (minimap || compass)
+        if ((minimap && map_up) || (compass && compass_up))
             o = pc.t < 0.5 ? a0 : b0;
     }
     imageStore(outImg, p, bytes(o.rgb, b0.a));
 }
+#endif
 #endif

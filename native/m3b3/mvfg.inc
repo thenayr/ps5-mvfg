@@ -11,6 +11,7 @@
  *   pass 1  dilate frame j's motion (nearest depth in 3x3); clear the scatter keys and level 0
  *   pass 2,3 scatter B's texels to t (2x2, nearest depth wins: atomicMax), then their motion
  *   pass 4,5 pyramid down (farthest valid) and up (holes take the parent), per generated frame
+ *   pass 7  (HUD rectangles on) is the minimap / compass up? once per block, for both resolves
  *   pass 6  resolve each generated frame at 4K into LSFG's output image (mvfg.comp has the details).
  * The GPU checks the tags itself: a frame whose snapshot never ran is shown as itself, not guessed. */
 
@@ -21,7 +22,7 @@
 #define FG_OW 3840u
 #define FG_OH 2160u
 #define FG_LEVELS 6 /* 1280x720 .. 40x23 */
-#define FG_PASSES 7
+#define FG_PASSES 8
 
 struct fg_push
 {
@@ -29,7 +30,8 @@ struct fg_push
     float t0, t1, t;
     uint32_t half_, hud_mask, stale; /* stale: bit 0 = no new motion (a menu), bit 1 = this frame starts a camera cut */
 };
-/* the fixed HUD rectangles (minimap, compass) shown from the nearer real frame; /data/gta6-fg-nohudmask turns it off */
+/* the fixed HUD rectangles (minimap, compass) shown from the nearer real frame while the shader sees that overlay up;
+ * /data/gta6-fg-nohudmask turns it off */
 static volatile bool g_fg_hud_mask = true;
 /* HDR output: the game's display buffers are 2:10:10:10 words instead of four bytes, and the resolve pass unpacks
  * them itself (mvfg.comp px(); the images stay R8G8B8A8 - the same 32 bits). Found from the game's own buffer
@@ -233,8 +235,8 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     const uint64_t c0 = tsc();
     const bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 5) && fg_pass(device, 2, t2, 2) &&
                     fg_pass(device, 3, t3, 4) && fg_pass(device, 4, t4, 2) && fg_pass(device, 5, t4, 2) &&
-                    fg_pass(device, 6, t6, 7);
-    flog(L, "mvfg: 7 pipelines -> %s (%llu ms)\n", ok ? "ok" : "FAILED", (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
+                    fg_pass(device, 6, t6, 7) && fg_pass(device, 7, t6, 7);
+    flog(L, "mvfg: 8 pipelines -> %s (%llu ms)\n", ok ? "ok" : "FAILED", (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
     if (!ok)
         return;
 
@@ -378,7 +380,7 @@ static void mvfg_poll(void)
     {
         g_fg_hud_mask = mask;
         flog("/data/gta6-worker.txt", "live: mvfg HUD rectangles (minimap, compass) %s\n",
-             mask ? "shown from the nearer real frame" : "interpolated like the rest");
+             mask ? "shown from the nearer real frame while up" : "interpolated like the rest");
     }
     {
         bool hdr = g_fg_hdr;
@@ -488,6 +490,9 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         for (int l = FG_LEVELS - 1; l >= 0; l--)
             fg_dispatch(cmd, 5, g_fg_set_up[h][l], pc, g_fg_lvl_w[l], g_fg_lvl_h[l]);
     }
+    /* pass 7: one invocation on the first resolve's set (its frames A and B) -> tags.tag[3] for both resolves */
+    if (pc.hud_mask & 1u)
+        fg_dispatch(cmd, 7, g_fg_set_resolve[count % 3][0][target & 1], pc, 1, 1);
     for (uint32_t g = 0; g < gens; g++)
     {
         pc.t = g == 0 ? pc.t0 : pc.t1;

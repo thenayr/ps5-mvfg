@@ -25,7 +25,8 @@ Built and tested against one title so far (PPSA38500). Moving to another game me
   (`native/m3b3/mvview.inc`), the world-wait stub and the code fingerprint (`native/one/gta6fg.c`,
   `native/one/fingerprint.h` from `native/tools/eboot_fingerprint.py`), and the title ID.
 - **The motion-vector frame generation's calibration** (`native/m3b3/mvfg.comp`): the motion-vector convention and
-  scale, the depth model (reversed-Z, near/far), and the fixed HUD rectangles.
+  scale, the depth model (reversed-Z, near/far), and the HUD boxes (the minimap panel and compass marker: their
+  places and the pixel tests that tell when they are on screen).
 - **Where motion vectors exist at all:** a game without an upscaler that takes them needs another source (or the
   Lossless Scaling path, which needs only the flip hook).
 
