@@ -47,3 +47,9 @@ __pycache__/
 # vendored prebuilt driver archives (GPL-3.0) - tracked despite the *.a / *.o rules above
 !/driver/prebuilt/lib/*.a
 !/driver/prebuilt/lib/mesa-util/*.o
+# what toolchain/setup.sh downloads and builds (BUILD.md); its scripts and stub lists are tracked
+/toolchain/dl/
+/toolchain/ps5-payload-sdk/
+/toolchain/sdk285/
+/toolchain/bin/
+/toolchain/module-build.log

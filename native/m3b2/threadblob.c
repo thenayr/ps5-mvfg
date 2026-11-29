@@ -160,7 +160,7 @@ __attribute__((section(".text.sf"), used)) uint64_t a_sf(uint64_t a, uint64_t b,
                 /* fit the pool into what is actually free now, after our module region */
                 uint64_t target = s->pool_bytes;
                 if (s->avail_size) {
-                    uint64_t room = s->avail_size;
+                    uint64_t room = s->avail_phys; /* the run's LENGTH: avail_size holds its start (the probe's pointers are swapped) */
                     if (room > s->alloc_size)
                         room -= s->alloc_size;
                     else

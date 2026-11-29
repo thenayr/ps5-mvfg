@@ -31,7 +31,7 @@ try:
         buf += chunk
         sys.stdout.write(chunk.decode("utf-8", "replace"))
         sys.stdout.flush()
-        if b"gta6-fg: done" in buf:
+        if b"gta6-fg: done" in buf or b"fwprobe: done" in buf:
             break
 except socket.timeout:
     print("\n(no output for %d s)" % a.wait)

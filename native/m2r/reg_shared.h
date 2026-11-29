@@ -45,6 +45,19 @@
 #define MOD_POOL_TYPE 12
 #endif
 
+/* The second allocator's GOT slot and its unresolved (lazy PLT) value, eboot-relative (PPSA38500).
+ * Firmware-independent: these are offsets in the game, not in a system library. */
+#define REG_VA_GOT2 0xa3eb400u
+#define REG_VA_GOT2_LAZY 0x8f68c96u
+#define REG_VA_EBOOT_END 0xe7c8000u
+/* reg_shared sits at eboot+0xe7c6000 and alloc_shared at +0xe7c7000: only this much is ours. h2[] runs past
+ * that page if all 64 entries fill, so the hook stops logging at the last entry that fits. */
+#define REG_SHARED_PAGE 0x1000u
+/* hook2's fixed offset in the reghook blob (reghook.ld places it, build.sh checks it, m2inj arms cave + this).
+ * 0xC80, not the original 0xC00: reg_entry grew past 0xC00 with clang 21 (3082 bytes); hook2 (677) still ends
+ * before native/one's world-wait stub at cave + 0xF80. */
+#define REG_HOOK2_OFF 0xC80u
+
 struct reg_shared {
     uint64_t magic;
     uint64_t orig_register; /* original GOT value for sceVideoOutRegisterBuffers2 */
@@ -100,7 +113,9 @@ struct reg_shared {
     int64_t avail_phys;     /* its physical address */
     uint64_t pool_phys;     /* physical address of the pool */
     uint64_t top_use;       /* bytes we placed at the top (region + pool) */
-    /* 13.00 second allocator (the 6.2 GiB call's import, 0x800299610). Patched into its GOT slot at
+    /* second allocator (the 6.2 GiB call's import; 0x800299610 on 13.00 only - a system-library address,
+     * different on every firmware, so it is never hardcoded: fn_alloc2 = 0 means "read the GOT slot live at
+     * registration, and skip hook2 if it is still unresolved"). Patched into its GOT slot at
      * registration and hooked on the game's MAIN thread, where sceKernelAvailableDirectMemorySize
      * actually works (the flip thread returns ENOMEM even with 7 GiB free). Every call and the free
      * space after it is logged here. */
@@ -113,6 +128,28 @@ struct reg_shared {
     uint64_t h2_n;
     uint64_t h2_total;      /* sum of sizes seen by hook2 (to trigger after the type-11 total) */
     uint64_t late_done;     /* hook2 has attempted the post-big-block allocation */
+    /* The game may register its display buffers more than once (11.60; HDR on 13.00): a later registration
+     * of the same handle/set/start gets ours appended again, otherwise the frame loop's indices 2..5 vanish
+     * (flips fail 0x8029000a). expand_count counts the combined calls; expand_rc holds the latest rc,
+     * expand_first_rc the first. */
+    uint64_t expand_count;  /* combined (game + ours) registrations made */
+    int64_t expand_first_rc; /* rc of the first one (expand_rc holds the latest) */
+    /* Identity of the registration our buffers were first appended to; a different set is left alone. */
+    uint64_t first_handle;
+    uint64_t first_set;
+    uint64_t first_start;
+    /* The attribute struct copied at CALL time (the game's pointer is stale later); attr0 = first call,
+     * attr1 = latest. The pixel-format word tells SDR from HDR. */
+    uint64_t attr0[8];
+    uint64_t attr1[8];
+    uint64_t first_attr_seen;
+    /* direct-memory types of our appended display buffers and of the driver pool (m2inj: BUF_MEM_TYPE,
+     * MOD_POOL_TYPE), and the TileHeap size the game will ask for (TILEHEAP_ORIG, less TILEHEAP_SHRINK once
+     * applied). Before h2[]: the struct's tail runs past REG_SHARED_PAGE into alloc_shared, which the loader
+     * overwrites later. */
+    uint64_t buf_mem_type;
+    uint64_t pool_mem_type;
+    int64_t tileheap_bytes;
     struct h2_ent {
         uint64_t size, start, end, phys;
         int32_t type;
@@ -121,13 +158,4 @@ struct reg_shared {
         uint64_t avail_size;
         int64_t avail_phys;
     } h2[64];
-    /* direct-memory type of our appended display buffers (set by m2inj, BUF_MEM_TYPE). Appended: earlier offsets
-     * stay. */
-    uint64_t buf_mem_type;
-    /* the TileHeap size the game will ask for (m2inj: TILEHEAP_ORIG, less TILEHEAP_SHRINK once applied) */
-    int64_t tileheap_bytes;
-    /* direct-memory type of the driver pool (set by m2inj, MOD_POOL_TYPE) */
-    uint64_t pool_mem_type;
-    /* registrations after the first that got our buffers appended again (13.60 registers its set twice) */
-    uint64_t reexpands;
 };

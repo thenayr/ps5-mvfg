@@ -31,6 +31,39 @@ struct fg_push
 };
 /* the fixed HUD rectangles (minimap, compass) shown from the nearer real frame; /data/gta6-fg-nohudmask turns it off */
 static volatile bool g_fg_hud_mask = true;
+/* HDR output: the game's display buffers are 2:10:10:10 words instead of four bytes, and the resolve pass unpacks
+ * them itself (mvfg.comp px(); the images stay R8G8B8A8 - the same 32 bits). Found from the game's own buffer
+ * (mvfg_detect_hdr); /data/gta6-fg-hdr and /data/gta6-fg-sdr force it either way. LSFG's passes do not know the
+ * layout: with HDR output only the motion-vector generator shows a correct picture. */
+static volatile bool g_fg_hdr = false;
+static int g_fg_hdr_votes = 0;
+
+/* 1 = 10-bit, 0 = 8-bit, -1 = cannot tell. The top byte of a pixel: 8-bit buffers carry alpha there (0xff, or 0x00,
+ * or anything if the game left a value in alpha); a 10-bit pixel has its 2-bit alpha in the top two bits (opaque:
+ * the byte is >= 0xc0) over six bits of a colour channel, so it varies with the picture. Opaque 10-bit: nearly every
+ * sampled byte >= 0xc0 and not nearly all 0xff. Read-only, 4096 pixels spread over the buffer. */
+static int mvfg_detect_hdr(void)
+{
+    const volatile uint8_t *b = (const volatile uint8_t *)(uintptr_t)g_game_bufs[0];
+    if (!b)
+        return -1;
+    const uint32_t npx = 3840u * 2176u, n = 4096u;
+    uint32_t ge_c0 = 0, ff = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const uint32_t px = (uint32_t)(((uint64_t)i * 2654435761ull + 12345ull) % npx);
+        const uint8_t top = b[(size_t)px * 4u + 3u];
+        ge_c0 += top >= 0xc0u;
+        ff += top == 0xffu;
+    }
+    /* not every pixel: the buffer is 2176 rows for a 2160-row picture, and the 16 spare rows stay zero (the first
+     * version asked for all of them and never saw a 10-bit buffer) */
+    if (ge_c0 >= n * 19u / 20u && ff < n * 9u / 10u)
+        return 1;
+    if (ff >= n * 19u / 20u || ge_c0 < n / 2u)
+        return 0;
+    return -1;
+}
 /* menus (HANDOFF item 53): the game does not call its upscaler there, so the motion stays the last world frame's.
  * FG_STALE_RUN blocks in a row without a new apply call -> the snapshot is tagged STALE and the generated frames are the
  * nearer real frame. Two, not one: a single block without a call may be timing (the call landing a block late).
@@ -347,6 +380,29 @@ static void mvfg_poll(void)
         flog("/data/gta6-worker.txt", "live: mvfg HUD rectangles (minimap, compass) %s\n",
              mask ? "shown from the nearer real frame" : "interpolated like the rest");
     }
+    {
+        bool hdr = g_fg_hdr;
+        const char *how = "found from the game's buffer";
+        if (stat("/data/gta6-fg-hdr", &st) == 0)
+            hdr = true, how = "forced by /data/gta6-fg-hdr";
+        else if (stat("/data/gta6-fg-sdr", &st) == 0)
+            hdr = false, how = "forced by /data/gta6-fg-sdr";
+        else
+        {
+            /* three polls in a row must agree before it changes (a black or a white screen says nothing) */
+            const int d = mvfg_detect_hdr();
+            if (d < 0 || (d == 1) == g_fg_hdr)
+                g_fg_hdr_votes = 0;
+            else if (++g_fg_hdr_votes >= 3)
+                hdr = d == 1, g_fg_hdr_votes = 0;
+        }
+        if (hdr != g_fg_hdr)
+        {
+            g_fg_hdr = hdr;
+            flog("/data/gta6-worker.txt", "live: mvfg display buffers are %s (%s)\n",
+                 hdr ? "10-bit (HDR output): unpacked in the resolve pass" : "8-bit (SDR output)", how);
+        }
+    }
     const bool stale_on = stat("/data/gta6-fg-nostale", &st) != 0;
     if (stale_on != g_fg_stale_on)
     {
@@ -361,7 +417,8 @@ static void mvfg_poll(void)
         flog("/data/gta6-worker.txt", "live: mvfg camera cuts %s\n",
              cut_on ? "show the nearer real frame" : "are interpolated like the rest");
     }
-    const bool want = g_fg_ready && stat("/data/gta6-fg-mvfg", &st) == 0;
+    /* with 10-bit buffers LSFG's picture is garbage, so HDR output selects this generator by itself */
+    const bool want = g_fg_ready && (stat("/data/gta6-fg-mvfg", &st) == 0 || g_fg_hdr);
     if (want == g_fg_on)
         return;
     g_fg_on = want;
@@ -401,7 +458,7 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     pc.ntimes = gens;
     pc.t0 = gens == 2 ? 1.0f / 3.0f : 0.5f;
     pc.t1 = 2.0f / 3.0f;
-    pc.hud_mask = g_fg_hud_mask ? 1u : 0u;
+    pc.hud_mask = (g_fg_hud_mask ? 1u : 0u) | (g_fg_hdr ? 2u : 0u); /* bit 1: 10-bit display buffers (mvfg.comp) */
     /* did the game run its upscaler (new motion) since the last block? */
     const uint64_t calls = g_mv_calls;
     const uint64_t new_calls = calls - g_fg_calls_seen;

@@ -16,3 +16,4 @@ static const struct { uint32_t va, len; } FP_REGIONS[] = {
 #define FP_PSSR_OFF_HEAD 0x0668014833c3c031ull /* the same with xor eax,eax; ret over its first 3 bytes */
 #define FP_PSSR_FLAG_VA 0xe0e7650u /* the game's cached answer of the stub (1 = PSSR), cleared to 0 */
 static const uint32_t FP_TILEHEAP_SITES[] = {0xc7a3e1, 0xc7a627, 0x148f3b7, 0x64a230e, 0x67a2cf2, 0x8480de4, 0x84811d7, 0x85443a4, 0x8b032ec, 0x8b03968}; /* movabs imm64 = 0x185c00000 */
+static const unsigned long long FP_REGION_FNV[] = {0x67e83ac8ec94c69full, 0x98ae345bbab3a60full, 0x5101365b4a84350cull, 0x28d428654a87a242ull, 0xa68698685bec133full, 0x8cebdd6ee94c9d7eull};

@@ -24,6 +24,7 @@
 
 #include "reghook_blob.h"
 #include "reg_shared.h"
+#include "fw_profiles.h"
 
 #define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
@@ -39,9 +40,15 @@
  * video-out; build -DNBUF=1..3 to bisect the count where the picture survives (diagnostic: the
  * frame loop needs 4, so a working low count means the limit, not a usable config). Capped at 6 by
  * the reghook blob and by the shared struct's arrays. */
-#ifndef NBUF
-#define NBUF 4
+/* NBUF / MOD_MEM_TYPE / REGHOOK_ALLOC: -D overrides of the firmware row (fw_profiles.h), for diagnostic builds */
+static const struct fw_profile *g_fw; /* picked in main() */
+static unsigned g_nbuf(void) {
+#ifdef NBUF
+    return NBUF;
+#else
+    return g_fw ? g_fw->nbuf : 4;
 #endif
+}
 /* direct-memory type of our display buffers: 12 (display type), the proven recipe. (On 13.60 type 1 blacked the
  * screen just like 12 did with the old placement: the cause was where they sat, reghook.c.) */
 #ifndef BUF_MEM_TYPE
@@ -175,17 +182,11 @@ static uintptr_t lib_sym(pid_t pid, const char *const *libs, int nlibs, const ch
     }
     return 0;
 }
-/* resolve an export by its 11-char NID (kernel_dynlib_resolve): firmware-independent, unlike a fixed address */
-static uintptr_t lib_nid(pid_t pid, const char *lib, const char *nid) {
-    uint32_t h = 0;
-    if (kernel_dynlib_handle(pid, lib, &h) != 0 || h == 0)
-        return 0;
-    return (uintptr_t)kernel_dynlib_resolve(pid, h, nid);
-}
 
 #ifdef M2INJ_VERIFY
-/* the one payload (native/one) defines this: 1 = the game's code is the build these addresses are for */
-int M2INJ_VERIFY(int pid, uintptr_t base);
+/* the one payload (native/one) defines this: 1 = the game's code is the build these addresses are for. `native` =
+ * the firmware's row places our memory early (want_mod_region): the TileHeap must then be shrunk to make room */
+int M2INJ_VERIFY(int pid, uintptr_t base, int native);
 #endif
 
 /* Try to install the hook on `pid`. Returns 1 if installed (or already ours), 0 if the process is not ready yet,
@@ -212,7 +213,7 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
     if (!cur || (cur >= base && cur < base + VA_EBOOT_END))
         return 0; /* GOT not linked yet */
 #ifdef M2INJ_VERIFY
-    if (!M2INJ_VERIFY((int)pid, base))
+    if (!M2INJ_VERIFY((int)pid, base, (int)g_fw->want_mod_region))
         return -1;
 #endif
 
@@ -252,42 +253,42 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
     s.fn_mmap = fmm;
     s.fn_dms = fdms;
     s.fn_avail = fav;
-    /* the 6.2 GiB startup allocation goes through a second direct-memory implementation: libSceAmpr's
-     * Q07J7XpvhrU, GOT slot base+0xa3eb400. Prefer the slot's live resolved value; if it is still lazy (points
-     * at the PLT push sequence), resolve the export by NID. (13.00 used a fixed 0x800299610 here, which is
-     * that firmware's library address and wrong on any other.) Unresolved = no second-allocator hook. */
+    /* The 6.2 GiB startup allocation goes through a second direct-memory implementation (GOT slot
+     * base+REG_VA_GOT2). Use the slot's live resolved value if it is resolved now. If it is still lazy (or
+     * points into the eboot), leave fn_alloc2 = 0: the reghook re-reads the slot at registration and skips
+     * hook2 if it is still unresolved. The old fallback, 0x800299610, was 13.00's system-library address -
+     * on any other firmware (11.60) it is a wild jump at the game's 6.2 GiB allocation. Without hook2 the
+     * module region + pool are taken late by the SetFlip hook (threadblob a_sf), the 11.40 path. */
     uint64_t v2 = 0;
-    (void)rd(pid, base + 0xa3eb400u, &v2, 8);
-    s.fn_alloc2 = (v2 == 0 || v2 == (uint64_t)(base + 0x8f68c96u)) ? lib_nid(pid, "libSceAmpr.sprx", "Q07J7XpvhrU") : v2;
-    out("second allocator (libSceAmpr Q07J7XpvhrU): GOT %#lx -> fn %#lx\n", (unsigned long)v2,
-        (unsigned long)s.fn_alloc2);
-#ifndef HOOK2
-    /* the second-allocator hook served the 13.00 backport shim's late allocation; natively the reghook places
-     * everything early, so it is off unless built with -DHOOK2 (its GOT patch then also logs the game's calls) */
-    s.fn_alloc2 = 0;
-#endif
+    (void)rd(pid, base + REG_VA_GOT2, &v2, 8);
+    s.fn_alloc2 = fw_alloc2_at_arm(g_fw, v2, base, REG_VA_EBOOT_END);
+    out("second allocator GOT %#lx = %#lx -> fn_alloc2 %#lx (%s)\n", (unsigned long)(base + REG_VA_GOT2),
+        (unsigned long)v2, (unsigned long)s.fn_alloc2,
+        !s.fn_alloc2 ? "unresolved: re-read at registration" : s.fn_alloc2 == v2 ? "resolved" : "firmware fallback");
+
     s.fn_mprotect = fmp;
-    s.got2 = base + 0xa3eb400u;
-    s.hook2_addr = base + VA_CAVE + 0xC00u;
+    s.got2 = base + REG_VA_GOT2;
+    s.hook2_addr = base + VA_CAVE + REG_HOOK2_OFF;
     s.want_expand = 1;
-#ifdef NO_EXPAND
-    s.want_expand = 0; /* diagnostic: the reghook only forwards the game's own registration */
-#endif
-    s.nbuf = NBUF;
+    s.nbuf = g_nbuf();
     s.buf_bytes = BUF_BYTES;
     s.buf_mem_type = BUF_MEM_TYPE;
 #ifdef MIRROR_REC
     s.mirror_rec = 1; /* our appended record copies the game's buffer-0 record fields (13.00 diag) */
 #endif
-    /* The reghook stacks the module region + driver pool at the top of direct memory, early, at registration
-     * (reghook.c: only when they stay clear of the game's own run, i.e. with the TileHeap shrunk). That is the
-     * one placement that works natively (13.60): late, the game has taken everything, and a first-fit
-     * allocation anywhere in its run black-screens or crashes it. -DNO_REGHOOK_ALLOC leaves it to the late path
-     * (the 13.00 backport shim's own pool). */
+    /* 13.00 / 11.60: the SetFlip hook (threadblob a_sf, the game's flip thread) or hook2 allocates the module
+     * region + pool LATE, where it works under the backport shim; the reghook allocates only the buffers there.
+     * 13.60 (native, want_mod_region): the reghook stacks buffers, module region and driver pool at the top of
+     * direct memory at registration (reghook.c, only when they stay clear of the game's run, i.e. with the
+     * TileHeap shrunk) - late, the game has taken everything and a first-fit allocation anywhere in its run
+     * black-screens or crashes it. There hook2 is not armed at all (got2 = 0). -DREGHOOK_ALLOC=1 forces the
+     * early placement. */
+    s.want_mod_region = g_fw->want_mod_region;
+#ifdef REGHOOK_ALLOC
     s.want_mod_region = 1;
-#ifdef NO_REGHOOK_ALLOC
-    s.want_mod_region = 0;
 #endif
+    if (s.want_mod_region)
+        s.got2 = 0;
     /* the TileHeap size the game will ask for: the live immediate of its allocation call (eboot 0x85443a2,
      * movabs rdx, size) - TILEHEAP_ORIG, or less once the one payload has shrunk it */
     s.tileheap_bytes = TILEHEAP_ORIG;
@@ -299,11 +300,15 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
      * shim the module's code ran ~15x slow from it (76 compiles ~3 min vs ~11 s on 11.40, run
      * fg60-run4). Under the shim type 12 keeps the picture (bp_helper protects scan-out); natively
      * any early direct alloc black-screened 13.00. Build -DMOD_MEM_TYPE=N to try another. */
-#ifndef MOD_MEM_TYPE
-#define MOD_MEM_TYPE 12
-#endif
+#ifdef MOD_MEM_TYPE
     s.mod_mem_type = MOD_MEM_TYPE;
+#else
+    s.mod_mem_type = g_fw->mod_mem_type;
+#endif
     s.pool_mem_type = MOD_POOL_TYPE;
+#ifdef NO_LATE_ALLOC
+    s.late_done = 1; /* control build: hook2 only logs the game's requests, it allocates nothing of ours */
+#endif
     if (wr(pid, data, &s, sizeof(s)) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0)
         return 0;
     if (set_got(pid, got, cave) != 0)
@@ -315,6 +320,14 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 int main(void) {
     out("m2inj: launch-time injector. Close GTA VI, then launch it now. Waiting up to %d s...\n", WAIT_LAUNCH_S);
     raise_rights();
+    const uint32_t fw = kernel_get_fw_version();
+    g_fw = fw_profile_for(fw);
+    if (!g_fw) {
+        out("firmware %#x has no profile in fw_profiles.h (supported: 13.00, 11.60, 13.60): nothing done\nm2inj: done\n",
+            fw);
+        return 1;
+    }
+    out("firmware %#x -> profile %s%s\n", fw, g_fw->name, g_fw->tested ? "" : " (UNTESTED on this firmware)");
     pid_t hooked = 0;
     uintptr_t data = 0;
     const int iters = WAIT_LAUNCH_S * 1000 / POLL_MS;
@@ -362,8 +375,8 @@ int main(void) {
     out("game call: handle %#lx set %lu start %lu count %lu attr %#lx; game buffers %#lx %#lx\n", (unsigned long)s.last[0],
         (unsigned long)s.last[1], (unsigned long)s.last[2], (unsigned long)s.last[3], (unsigned long)s.last[4],
         (unsigned long)s.game_bufs[0], (unsigned long)s.game_bufs[1]);
-    for (int i = 0; i < NBUF; i++)
-        out("  our buf[%d] alloc_rc %ld phys %#lx map_rc %ld virt %#lx\n", i, (long)s.alloc_rc[i],
+    for (unsigned i = 0; i < g_nbuf(); i++)
+        out("  our buf[%u] alloc_rc %ld phys %#lx map_rc %ld virt %#lx\n", i, (long)s.alloc_rc[i],
             (unsigned long)s.buf_phys[i], (long)s.map_rc[i], (unsigned long)s.buf_virt[i]);
     out("game record dump (first 96 bytes of its buffer array, as u64):\n");
     for (int i = 0; i < 12; i += 4)
@@ -372,9 +385,13 @@ int main(void) {
     out("module region (pre-allocated early, mem_type %lu): virt %#lx bytes %#lx alloc_rc %#lx map_rc %#lx\n",
         (unsigned long)s.mod_mem_type, (unsigned long)s.mod_region, (unsigned long)s.mod_region_bytes,
         (unsigned long)(uint64_t)s.mod_alloc_rc, (unsigned long)(uint64_t)s.mod_map_rc);
-    out("dms probe: dms %#llx (%lld MiB) avail_rc %#lx avail_size %#llx (%lld MiB) avail_phys %#llx\n",
+    /* sceKernelAvailableDirectMemorySize(start, end, align, &phys, &size): the hooks pass the out
+     * pointers in the opposite order, so the names are swapped - avail_size holds where the largest free run
+     * starts and avail_phys how long it is (it starts right after our buffers and ends at dms). */
+    out("dms probe: dms %#llx (%lld MiB) avail_rc %#lx; largest free run after our buffers: at phys %#llx, %#llx bytes "
+        "(%lld MiB)\n",
         (unsigned long long)s.dms, (long long)(s.dms >> 20), (unsigned long)(uint64_t)s.avail_rc,
-        (unsigned long long)s.avail_size, (long long)(s.avail_size >> 20), (unsigned long long)s.avail_phys);
+        (unsigned long long)s.avail_size, (unsigned long long)s.avail_phys, (long long)(s.avail_phys >> 20));
     out("top placement: top_use %#llx; pool at %#llx phys %#llx\n", (unsigned long long)s.top_use,
         (unsigned long long)s.pool_base, (unsigned long long)s.pool_phys);
     out("second-allocator hook: installed %lu got2 %#lx -> hook2 %#lx (fn %#llx, mprotect %#lx)\n",
@@ -388,9 +405,10 @@ int main(void) {
         (unsigned long)(uint64_t)s.expand_rc, (long)s.expand_rc, s.fallback ? "  [fell back to the game's own call]" : "",
         s.mirror_rec ? "  [mirror_rec: our record copies the game's]" : "");
     if (s.expanded)
-        out("SUCCESS: %lu buffers registered in one call; our %d are at indices %lu..%lu. We can flip them for generated "
+        out("SUCCESS: %lu buffers registered in one call; our %u are at indices %lu..%lu. We can flip them for generated "
             "frames.\n",
-            (unsigned long)s.final_count, NBUF, (unsigned long)s.our_start, (unsigned long)(s.our_start + NBUF - 1));
+            (unsigned long)s.final_count, g_nbuf(), (unsigned long)s.our_start,
+            (unsigned long)(s.our_start + g_nbuf() - 1));
     else
         out("combined call refused (game still has its own buffers via fallback). Next: vary our buffer memory type.\n");
     out("m2inj: done\n");

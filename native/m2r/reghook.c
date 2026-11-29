@@ -26,6 +26,14 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
     /* install the second-allocator hook (13.00): the 6.2 GiB call goes through a different import
      * (0x800299610) than libkernel's AllocateDirectMemory. Patch its GOT slot here, at registration,
      * on the game's main thread - where direct-memory queries/allocations actually work. */
+    if (!s->fn_alloc2 && s->got2 && !s->h2_installed) {
+        /* not resolved when m2inj armed us: read the slot now, on the game's main thread. Accept it only if it
+         * points outside the eboot (a resolved system-library address); otherwise hook2 stays off. */
+        const uint64_t eb = s->got2 - REG_VA_GOT2;
+        const uint64_t live = *(volatile const uint64_t *)(uintptr_t)s->got2;
+        if (live && (live < eb || live >= eb + REG_VA_EBOOT_END))
+            s->fn_alloc2 = live;
+    }
     if (s->fn_alloc2 && s->got2 && s->hook2_addr && !s->h2_installed) {
         int ok = 0;
         if (s->fn_mprotect) {
@@ -42,6 +50,16 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
     s->last[2] = start_index;
     s->last[3] = count;
     s->last[4] = attr;
+    /* Copy the game's attribute struct at CALL time - the pointer is stale by the time anything reads
+     * it later (item 62: the bytes 0.5 s after the call were stack garbage). attr0 = first call,
+     * attr1 = latest; the pixel-format word lets HDR be detected instead of the /data flag. */
+    if (attr) {
+        const volatile uint64_t *ap = (const volatile uint64_t *)(uintptr_t)attr;
+        uint64_t *dst = s->first_attr_seen ? s->attr1 : s->attr0;
+        for (int i = 0; i < 8; i++)
+            dst[i] = ap[i];
+        s->first_attr_seen = 1;
+    }
 
     /* dump the game's raw buffer-record array (first 96 bytes) so we can read 13.00's actual record
      * layout/stride; the array is in the eboot's data, a 96-byte read is in-bounds. */
@@ -55,13 +73,13 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         typedef int32_t (*alloc_t)(int64_t, int64_t, uint64_t, uint64_t, int32_t, int64_t *);
         typedef int32_t (*map_t)(void **, uint64_t, int32_t, int32_t, int64_t, uint64_t);
         uint64_t n = s->nbuf > 6 ? 6 : s->nbuf;
-        /* ---- our direct memory goes at the TOP of [0, dms), stacked downwards ----
+        /* ---- 13.60 (want_mod_region): our direct memory goes at the TOP of [0, dms), stacked downwards ----
          * The game's own blocks are placed first-fit from 0 (allocmon, 13.60): type-11 blocks up to GAME_LOW_END,
-         * then the TileHeap (GAME_BIG_REQ, one contiguous WC_GARLIC block, int 0x41 if it fails), then a
-         * GAME_MID_BLOCK block, then a 13 MiB one. Anything of ours in that run pushes a later block out and the
-         * game stalls (black screen after the splash) or dies in System Init (SIGBUS). So, from dms down: our
-         * display buffers, the module region, the driver pool - the pool sized to what stays free above the
-         * game's total plus TOP_MARGIN. */
+         * then the TileHeap (one contiguous WC_GARLIC block, int 0x41 if it fails), then a GAME_MID_BLOCK block,
+         * then a 13 MiB one. Anything of ours in that run pushes a later block out and the game stalls (black
+         * screen after the splash) or dies in System Init (SIGBUS). So, from dms down: our display buffers, the
+         * module region, the driver pool - the pool sized to what stays free above the game's total plus
+         * TOP_MARGIN. The backport profiles (late module region + pool) keep the buffers' first-fit placement. */
         typedef int64_t (*dms_t)(void);
         typedef int32_t (*avail_t)(int64_t, int64_t, uint64_t, uint64_t *, int64_t *);
         int64_t dms = s->fn_dms ? ((dms_t)s->fn_dms)() : 0;
@@ -76,7 +94,8 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         const int64_t game_end = GAME_LOW_END + s->tileheap_bytes + GAME_MID_BLOCK + GAME_TOP_BLOCK_BYTES;
         const int64_t top = dms > game_end ? dms : MOD_SEARCH_END;
         const int64_t bufs_bytes = (int64_t)((n * s->buf_bytes + 0x1fffff) & ~UINT64_C(0x1fffff));
-        const int64_t buf_lo = (top - bufs_bytes) & ~(int64_t)0x1fffff, buf_hi = top;
+        const int64_t buf_lo = s->want_mod_region ? (top - bufs_bytes) & ~(int64_t)0x1fffff : 0;
+        const int64_t buf_hi = s->want_mod_region ? top : (int64_t)0x380000000LL;
         for (uint64_t i = 0; i < n; i++) {
             int64_t phys = 0;
             s->alloc_rc[i] = ((alloc_t)s->fn_alloc)(buf_lo, buf_hi, s->buf_bytes, 0x20000, (int32_t)s->buf_mem_type, &phys);
@@ -113,31 +132,18 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
                     s->mod_region_bytes = MOD_REGION_BYTES;
                 }
             }
-        } else if (region_ok && s->fn_mmap) {
-            typedef void *(*mmap_t)(void *, uint64_t, int, int, int, int64_t);
-            void *m = ((mmap_t)s->fn_mmap)(0, MOD_REGION_BYTES, 0x3, 0x1002, -1, 0); /* RW, PRIVATE|ANON */
-            if (m != (void *)-1 && m != 0) {
-                s->mod_region = (uint64_t)(uintptr_t)m;
-                s->mod_region_bytes = MOD_REGION_BYTES;
-                s->mod_alloc_rc = 0;
-                s->mod_map_rc = 0;
-            } else {
-                s->mod_alloc_rc = -1;
-            }
         }
-        if (region_ok) {
-            if (pool_want > 0) {
-                int64_t pphys = 0;
-                s->pool_alloc_rc = ((alloc_t)s->fn_alloc)(pool_start, pool_start + pool_want, (uint64_t)pool_want,
-                                                          0x200000, (int32_t)s->pool_mem_type, &pphys);
-                if (s->pool_alloc_rc == 0) {
-                    void *v = 0;
-                    s->pool_map_rc = ((map_t)s->fn_map)(&v, (uint64_t)pool_want, 0x33, 0, pphys, 0x200000);
-                    if (s->pool_map_rc == 0) {
-                        s->pool_base = (uint64_t)(uintptr_t)v;
-                        s->pool_bytes = (uint64_t)pool_want;
-                        s->pool_phys = (uint64_t)pphys;
-                    }
+        if (region_ok && pool_want > 0) {
+            int64_t pphys = 0;
+            s->pool_alloc_rc = ((alloc_t)s->fn_alloc)(pool_start, pool_start + pool_want, (uint64_t)pool_want,
+                                                      0x200000, (int32_t)s->pool_mem_type, &pphys);
+            if (s->pool_alloc_rc == 0) {
+                void *v = 0;
+                s->pool_map_rc = ((map_t)s->fn_map)(&v, (uint64_t)pool_want, 0x33, 0, pphys, 0x200000);
+                if (s->pool_map_rc == 0) {
+                    s->pool_base = (uint64_t)(uintptr_t)v;
+                    s->pool_bytes = (uint64_t)pool_want;
+                    s->pool_phys = (uint64_t)pphys;
                 }
             }
         }
@@ -148,22 +154,21 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         uint64_t data, meta, r0, r1;
     };
 
-    /* 13.60: the game registers its set a second time (seen_calls 2, same handle, index 0, count 2), which drops
-     * ours with it (the module's flips of 2..5 then fail INVALID_INDEX) - so every registration of the same shape
-     * gets ours appended again, at the same indices */
-    const int same_shape =
-        !s->expanded || (start_index + count == s->our_start && count + s->nbuf == s->final_count);
-    if (s->want_expand && s->alloc_done && same_shape && attr) {
+    const int same_as_first = s->expanded && (uint64_t)handle == s->first_handle &&
+                              (uint64_t)set_index == s->first_set && (uint64_t)start_index == s->first_start;
+    if (s->want_expand && s->alloc_done && attr && (!s->expanded || same_as_first)) {
         /* Register the game's buffers AND ours in the game's own single call: copy the game's records, append ours,
          * and call RegisterBuffers2 once with the larger count. This is the normal multi-buffer path (not a second
-         * registration), so the system accepts it. */
+         * registration), so the system accepts it. Done again on every later registration of the same handle/set/
+         * start (11.60; HDR on 13.00): the game would otherwise drop ours and our indices would no longer exist.
+         * A different set is left alone. */
         const struct vbuf *gb = (const struct vbuf *)(uintptr_t)buffers;
         uint64_t gc = count > 8 ? 8 : count;
         uint64_t n = s->nbuf > 6 ? 6 : s->nbuf;
         struct vbuf ext[14];
         for (uint64_t i = 0; i < gc; i++) {
             ext[i] = gb[i];
-            if (i < 2)
+            if (i < 2 && !s->expanded)
                 s->game_bufs[i] = gb[i].data;
         }
         for (uint64_t i = 0; i < n; i++) {
@@ -182,19 +187,27 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         const int32_t rc = ((reg_fn)s->orig_register)((int32_t)handle, (int32_t)set_index, (int32_t)start_index, ext,
                                                       (int32_t)(gc + n), (void *)(uintptr_t)attr, (int32_t)a7,
                                                       (void *)(uintptr_t)a8);
+        if (s->expand_count++ == 0)
+            s->expand_first_rc = rc;
         s->expand_rc = rc;
-        s->our_start = start_index + gc;
-        s->final_count = gc + n;
         s->game_rc = rc;
         if (rc == 0) {
-            s->reexpands += s->expanded;
-            s->expanded = 1;
+            s->our_start = start_index + gc;
+            s->final_count = gc + n;
+            if (!s->expanded) {
+                s->expanded = 1;
+                s->first_handle = handle;
+                s->first_set = set_index;
+                s->first_start = start_index;
+            }
             return (uint64_t)(int64_t)rc;
         }
+        /* Combined call failed: fall back to the game's own call so the game still has its buffers. Ours are not
+         * registered now, so expanded goes back to 0 (the loader and the module refuse to use them). */
         s->expanded = 0;
-        /* Combined call failed: fall back to the game's own call so the game still has its buffers. */
         s->fallback = 1;
     }
+
     const int32_t game_rc = ((reg_fn)s->orig_register)((int32_t)handle, (int32_t)set_index, (int32_t)start_index,
                                                        (void *)(uintptr_t)buffers, (int32_t)count,
                                                        (void *)(uintptr_t)attr, (int32_t)a7, (void *)(uintptr_t)a8);
@@ -214,7 +227,9 @@ __attribute__((section(".hook2text"), used, noinline)) uint64_t
 hook2(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
     struct reg_shared *s = sp();
     const int32_t rc = ((h2_alloc_t)s->fn_alloc2)((int64_t)a, (int64_t)b, c, d, (int32_t)e, (int64_t *)(uintptr_t)f);
-    if (s->h2_n < 64) {
+    /* only the entries inside reg_shared's own page: past it is m3b3c's alloc_shared */
+    if (s->h2_n < 64 && __builtin_offsetof(struct reg_shared, h2) + (s->h2_n + 1) * sizeof(struct h2_ent) <=
+                            REG_SHARED_PAGE) {
         struct h2_ent *x = &s->h2[s->h2_n];
         x->size = c;
         x->start = a;

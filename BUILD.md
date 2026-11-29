@@ -54,6 +54,26 @@ G6_MULTIGEN=1 G6_INLINE=1 G6_MVFG=1 bash native/m3b3/build-m3b3c.sh
 VARIANT=120 bash native/one/build.sh
 ```
 
+### Building without the owner's local paths
+
+`toolchain/` holds a reproducible local setup (tried on Linux with LLVM 23 as the host compiler; the module it builds
+has the same layout and import tables as the one built with LLVM 18, and runs on the console):
+
+```bash
+bash toolchain/setup.sh                      # downloads the two payload SDKs, makes the AGC link stubs, builds ps5-native-tool
+PS5SX2=/path/to/PS5SX2 bash toolchain/build-all.sh   # module + native/one/gta6-fg-tester.elf
+```
+
+`PS5SX2` is a checkout of the PS5SX2 repository (its `ps5/proto/native/tooling`, `ehframe.ld` and Vulkan headers are
+used). `toolchain/env.sh` exports the same settings for running the individual scripts by hand. Without `~/rps5`,
+`native/one/build.sh` uses `toolchain/ps5-payload-sdk` and the host's LLVM by itself.
+
+To build only the loader, without the module toolchain, take the module out of an existing payload:
+
+```bash
+MODULE_FROM=/path/to/gta6-fg-tester.elf VARIANT=120 TESTER=1 bash native/one/build.sh
+```
+
 The module build (`build-m3b3c.sh` → `setup.sh` → `build-lsfg.sh`) links the driver from `$VK`. By default `$VK` is
 the owner's local `~/drv-203/ps5vk-133r57b-dbg` if present, otherwise this repo's `driver/prebuilt`. Set `VK` to
 point at a driver you built yourself.
@@ -62,25 +82,26 @@ point at a driver you built yourself.
 
 Tested with Homebrew `llvm`/`lld` 23, `vulkan-headers` 1.4 and the ps5-payload-sdk built for macOS. Point a directory
 (here `/tmp/g6bin`) at symlinks for `ld.lld` (Homebrew `lld`) and `llvm-config`, `llvm-objcopy`, `llvm-readelf`,
-`llvm-objdump`, `clang` (Homebrew `llvm`). `VULKAN_INC` must contain `vulkan/`, `vk_video/` and VMA's
+`llvm-objdump`, `llvm-nm`, `clang` (Homebrew `llvm`). `VULKAN_INC` must contain `vulkan/`, `vk_video/` and VMA's
 `vk_mem_alloc.h`.
 
 ```bash
 export PS5_PAYLOAD_SDK=$HOME/opt/ps5-payload-sdk LLVM_BIN=/tmp/g6bin LLVM_CONFIG=/tmp/g6bin/llvm-config \
   NAT=/path/to/PS5_Vulkan PS5_CLANG=/opt/homebrew/opt/llvm/bin/clang LLD=/opt/homebrew/bin/ld.lld \
   OBJCOPY=/opt/homebrew/opt/llvm/bin/llvm-objcopy VULKAN_INC=/path/to/vulkan-include \
-  LOSSLESS_DLL=/path/to/Lossless.dll G6_MULTIGEN=1 G6_INLINE=1 G6_MVFG=1
+  LOSSLESS_DLL=/path/to/Lossless.dll LLD_EXTRA='-z nodynamic-undefined-weak' G6_MULTIGEN=1 G6_INLINE=1 G6_MVFG=1
 bash native/m2r/build.sh            # the registration-hook blob (reghook_blob.h), after any m2r/reg_shared.h change
 bash native/m3b3/build-m3b3c.sh && VARIANT=120 bash native/one/build.sh
 ```
 
-`native/m3b3/ehframe.ld` and `native/m3b3/fp_ieee.c` are the two pieces ld.lld 23 needs that the Linux toolchain
-supplied implicitly.
+`native/m3b3/ehframe.ld` (used when `HERE_ORBIS` has no `orbis-shims/ehframe.ld`) and `native/m3b3/fp_ieee.c` (a weak
+`ps5_fp_ieee` for SDKs without it) are the pieces ld.lld 23 needs that the Linux toolchain supplied implicitly.
 
 ## Firmware 13.60 (native, no backport)
 
-The payload makes, with the game stopped at launch and only after the fingerprint check, the changes 13.60 needs
-(`native/one/checks.inc`); nothing has to be patched on disk:
+`native/m2r/fw_profiles.h` has a 13.60 row (`want_mod_region` = 1). With it the payload makes, with the game stopped
+at launch and only after the fingerprint check, the changes 13.60 needs (`native/one/checks.inc`); nothing has to be
+patched on disk:
 
 - **PSSR off:** the PSSR availability stub returns 0 *and* the game's cached answer (`FP_PSSR_FLAG_VA`) is cleared.
   On 13.60 the game has already asked by the time any patch lands, so a patch-system XML alone leaves it on PSSR
@@ -89,7 +110,9 @@ The payload makes, with the game stopped at launch and only after the fingerprin
   4.2 GiB). The game first-fits ~13.4 of its 13.65 GiB of direct memory, so this is where the frame generation's
   4 display buffers, module region and ~1.25 GiB pool (stacked at the top, `native/m2r/reghook.c`) come from. GTA
   allocates more after boot: leaving it 130 MiB or less stalls it at a black screen, hence `TOP_MARGIN` 256 MiB.
-- **Second registration:** the game registers its display buffers twice; the hook appends ours to both.
+- **Second registration:** the game registers its display buffers twice (three times with HDR output); the hook
+  appends ours to every registration of the same handle/set/start.
+- **No hook2:** with the early placement the second-allocator hook is not armed (`got2` = 0).
 
 Leave ps-patch-system's 40 FPS patch on and its code-cave patches off (they share the cave the payload uses).
 

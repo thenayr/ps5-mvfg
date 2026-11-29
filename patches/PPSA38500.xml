@@ -22,6 +22,11 @@
       <Line Type="bytes" Address="0x08922321" Value="be000000004531ff9090909090" />
     </PatchList>
   </Metadata>
+  <Metadata Title="Grand Theft Auto VI" Name="PSSR off (frame generation on backports that keep PSSR)" Note="Makes the game use its non-PSSR upscaler, as the 13.00 backport does: the frame generation reads its motion vectors there. Needed on 11.60 backports that leave the PSSR check alone. Can be combined with one FPS patch." Author="ps5-mvfg" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x09367550" Value="31c0c3" />
+    </PatchList>
+  </Metadata>
   <Metadata Title="Grand Theft Auto VI" Name="Locked 40 FPS (120 Hz)" Note="Untested. Flip rate 2 with 120 HZ forced: every 3rd vblank = even 40 fps. Enable only one GTA VI patch." Author="Criminal + flip-rate edit" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
     <PatchList>
       <Line Type="bytes" Address="0x045ec831" Value="9090909090909090" />

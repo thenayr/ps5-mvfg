@@ -1,8 +1,14 @@
 /* checks.inc (included by gta6fg.c) - the safety checks a build for other consoles needs (HANDOFF item 57).
  *  one_verify_game: called by m2inj (M2INJ_VERIFY) the moment the game is linked, BEFORE it writes anything: the
  *    game's code must hash to the build these addresses were made for (fingerprint.h from
- *    native/tools/eboot_fingerprint.py) and the code cave must still be empty. Two code changes are then made,
- *    with the game stopped, only after every check passed (each also accepted as already made):
+ *    native/tools/eboot_fingerprint.py) and the code cave must still be empty. It reports which of the regions
+ *    differs, so a mismatch says where. ONE_DIAG (build.sh DIAG=1, item 58) downgrades a fingerprint mismatch to a
+ *    WARNING and also prints the differing bytes - to learn what a tester's build differs in. It does NOT loosen the
+ *    per-write guards (m2inj's stub/GOT checks, m3b3c's SetFlip check, the world-wait apply-original and cave-empty
+ *    checks, mvview's apply-original check, the exact-value checks below); those stay hard, so nothing is written to
+ *    a wrong site. The code cave must still be empty even under ONE_DIAG (a non-empty cave = a module already
+ *    resident). Two code changes are then made, with the game stopped, only after every check passed (each also
+ *    accepted as already made):
  *    - PSSR off: the PSSR availability stub returns 0 (the 13.00 backport's change) and the game's cached answer
  *      of it is cleared (on 13.60 the game has already asked by now), so the game uses the fallback upscaler
  *      (mode 6) whose motion vectors and depth the frame generation reads, not PSSR (mode 5);
@@ -11,22 +17,49 @@
  *  tester_dll_ok (ONE_TESTER builds, which carry no Lossless.dll): the player's own Lossless.dll must be in
  *    /data/gta6-lsfg and be the version this was built and tested with. */
 #include "fingerprint.h"
+#ifdef ONE_DIAG
+#include "fingerprint_bytes.h" /* raw game bytes, git-ignored (eboot_fingerprint.py); diagnostic build only */
+#endif
 
-int one_verify_game(int pid, uintptr_t base);
-int one_verify_game(int pid, uintptr_t base) {
+int one_verify_game(int pid, uintptr_t base, int native);
+int one_verify_game(int pid, uintptr_t base, int native) {
     static uint8_t buf[0x1000];
+    const size_t NREG = sizeof(FP_REGIONS) / sizeof(FP_REGIONS[0]);
     uint64_t h = 0xcbf29ce484222325ull;
-    for (size_t r = 0; r < sizeof(FP_REGIONS) / sizeof(FP_REGIONS[0]); r++)
-        for (uint32_t off = 0; off < FP_REGIONS[r].len; off += (uint32_t)sizeof(buf)) {
-            const uint32_t left = FP_REGIONS[r].len - off;
-            const uint32_t n = left < sizeof(buf) ? left : (uint32_t)sizeof(buf);
-            if (rd((pid_t)pid, base + FP_REGIONS[r].va + off, buf, n) != 0) {
-                out("game check: could not read the game's code at %#x\n", FP_REGIONS[r].va + off);
-                return 0;
-            }
-            for (uint32_t i = 0; i < n; i++)
-                h = (h ^ buf[i]) * 0x100000001b3ull;
+    int mismatch = 0;
+#ifdef ONE_DIAG
+    uint32_t cum = 0; /* offset into FP_BYTES */
+#endif
+    for (size_t r = 0; r < NREG; r++) {
+        const uint32_t n = FP_REGIONS[r].len; /* every region fits in one buf (<= 0xe00) */
+        if (n > sizeof(buf) || rd((pid_t)pid, base + FP_REGIONS[r].va, buf, n) != 0) {
+            out("game check: could not read the game's code at %#x\n", FP_REGIONS[r].va);
+            return 0;
         }
+        uint64_t rh = 0xcbf29ce484222325ull;
+        for (uint32_t i = 0; i < n; i++) {
+            rh = (rh ^ buf[i]) * 0x100000001b3ull;
+            h = (h ^ buf[i]) * 0x100000001b3ull;
+        }
+        if (rh != FP_REGION_FNV[r]) {
+            mismatch++;
+            out("game check: region %u at %#x (+%#x) differs\n", (unsigned)r, FP_REGIONS[r].va, n);
+#ifdef ONE_DIAG
+            uint32_t d = 0;
+            while (d < n && buf[d] == FP_BYTES[cum + d])
+                d++;
+            char exp[49], act[49];
+            for (int k = 0; k < 16 && d + (uint32_t)k < n; k++) {
+                snprintf(exp + k * 3, 4, "%02x ", FP_BYTES[cum + d + k]);
+                snprintf(act + k * 3, 4, "%02x ", buf[d + k]);
+            }
+            out("  first differs at +%#x: expected %s| got %s\n", d, exp, act);
+#endif
+        }
+#ifdef ONE_DIAG
+        cum += n;
+#endif
+    }
     int cave_ok = 1, first = -1;
     for (uint32_t off = 0; off < FP_CAVE_LEN && cave_ok; off += (uint32_t)sizeof(buf)) {
         if (rd((pid_t)pid, base + FP_CAVE_VA + off, buf, sizeof(buf)) != 0) {
@@ -38,6 +71,7 @@ int one_verify_game(int pid, uintptr_t base) {
         for (size_t i = 0; i < sizeof(buf) && cave_ok; i++)
             cave_ok = buf[i] == (uint8_t)first;
     }
+    const int fp_ok = h == FP_HASH && mismatch == 0;
     uint64_t pssr = 0;
     const int pssr_read = rd((pid_t)pid, base + FP_PSSR_VA, &pssr, 8) == 0;
     const int pssr_ok = pssr_read && (pssr == FP_PSSR_ORIG_HEAD || pssr == FP_PSSR_OFF_HEAD);
@@ -52,16 +86,30 @@ int one_verify_game(int pid, uintptr_t base) {
                 (th[i] == (uint64_t)TILEHEAP_ORIG || th[i] == th_small);
         th_orig += th[i] == (uint64_t)TILEHEAP_ORIG;
     }
-    const int ok = h == FP_HASH && cave_ok && pssr_ok && flag_ok && th_ok;
-    out("game check: code fingerprint %016lx (expected %016lx), code cave %s, PSSR stub %s (answer %s), TileHeap %s"
-        " -> %s\n",
-        (unsigned long)h, (unsigned long)FP_HASH, cave_ok ? "empty" : "NOT EMPTY",
+    out("game check: code fingerprint %016lx (expected %016lx), %d region(s) differ, code cave %s, PSSR stub %s "
+        "(answer %s), TileHeap %s\n",
+        (unsigned long)h, (unsigned long)FP_HASH, mismatch, cave_ok ? "empty" : "NOT EMPTY",
         !pssr_ok ? "UNKNOWN" : pssr == FP_PSSR_OFF_HEAD ? "off" : "the game's own",
         !flag_ok ? "UNKNOWN" : pssr_flag & 1 ? "PSSR, cached" : "none cached",
-        !th_ok ? "UNKNOWN" : th_orig ? "the game's own" : "shrunk",
-        ok ? "the build this was made for" : "A DIFFERENT BUILD: not touching it");
+        !th_ok ? "UNKNOWN" : th_orig ? "the game's own" : "shrunk");
+    const int sites_ok = cave_ok && pssr_ok && flag_ok && th_ok;
+#ifdef ONE_DIAG
+    if (!sites_ok) {
+        out("game check: a module is already resident or a site to change is not as expected -> refusing even in "
+            "diagnostic mode\n");
+        return 0;
+    }
+    if (!fp_ok)
+        out("game check: DIAGNOSTIC BUILD - the code differs from the build this was made for, but continuing anyway.\n"
+            "  The per-site guards still protect each write; the game may still crash on an unvalidated build.\n");
+    else
+        out("game check: the build this was made for\n");
+#else
+    const int ok = fp_ok && sites_ok;
+    out("game check: %s\n", ok ? "the build this was made for" : "A DIFFERENT BUILD: not touching it");
     if (!ok)
         return 0;
+#endif
     uintptr_t at[2 + NTH];
     uint64_t val[2 + NTH];
     size_t n = 0;
@@ -73,7 +121,7 @@ int one_verify_game(int pid, uintptr_t base) {
         at[n] = base + FP_PSSR_FLAG_VA;
         val[n++] = pssr_flag & ~UINT64_C(0xff);
     }
-    for (size_t i = 0; i < NTH; i++)
+    for (size_t i = 0; i < NTH && native; i++)
         if (th[i] != th_small) {
             at[n] = base + FP_TILEHEAP_SITES[i];
             val[n++] = th_small;
@@ -90,8 +138,11 @@ int one_verify_game(int pid, uintptr_t base) {
             "Close it before it gets further.\n");
         return 0;
     }
-    out("game check: PSSR off, TileHeap %ld -> %ld MiB (%zu code changes)\n", (long)(TILEHEAP_ORIG >> 20),
-        (long)(th_small >> 20), n);
+    if (native)
+        out("game check: PSSR off, TileHeap %ld -> %ld MiB (%zu code changes)\n", (long)(TILEHEAP_ORIG >> 20),
+            (long)(th_small >> 20), n);
+    else
+        out("game check: PSSR off (%zu code changes)\n", n);
     return 1;
 }
 
