@@ -151,12 +151,16 @@ static uint32_t take_buffer(int32_t handle)
 #include <immintrin.h>
 extern "C" void ps5vk_flush_cpu_cache_nofence(const void *address, size_t bytes); /* the driver's, no fence */
 static uint64_t g_flush_ns = 0, g_ntcopy_ns = 0, g_copies = 0;
-__attribute__((target("avx2"))) static void frame_copy(void *dst, const void *src, size_t bytes, bool gpu_src)
+__attribute__((target("avx2,clflushopt"))) static void frame_copy(void *dst, const void *src, size_t bytes, bool gpu_src)
 {
     const uint64_t t0 = tsc();
     if (gpu_src)
     {
-        ps5vk_flush_cpu_cache_nofence(src, bytes);
+        /* Zen 2 non-serializing CLFLUSHOPT across the buffer, ordered once by MFENCE */
+        const char *p = (const char *)((uintptr_t)src & ~(uintptr_t)63);
+        const char *const end = (const char *)src + bytes;
+        for (; p < end; p += 64)
+            _mm_clflushopt(p);
         _mm_mfence();
     }
     const uint64_t t1 = tsc();
@@ -165,6 +169,8 @@ __attribute__((target("avx2"))) static void frame_copy(void *dst, const void *sr
     const size_t n = bytes / 128;
     for (size_t i = 0; i < n; i++, s += 128, d += 128)
     {
+        _mm_prefetch((const char *)(s + 512), _MM_HINT_NTA);
+        _mm_prefetch((const char *)(s + 576), _MM_HINT_NTA);
         const __m256i a = _mm256_load_si256((const __m256i *)(s));
         const __m256i b = _mm256_load_si256((const __m256i *)(s + 32));
         const __m256i c = _mm256_load_si256((const __m256i *)(s + 64));

@@ -81,13 +81,13 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
          * module region, the driver pool - the pool sized to what stays free above the game's total plus
          * TOP_MARGIN. The backport profiles (late module region + pool) keep the buffers' first-fit placement. */
         typedef int64_t (*dms_t)(void);
-        typedef int32_t (*avail_t)(int64_t, int64_t, uint64_t, uint64_t *, int64_t *);
+        typedef int32_t (*avail_t)(int64_t, int64_t, uint64_t, int64_t *, uint64_t *);
         int64_t dms = s->fn_dms ? ((dms_t)s->fn_dms)() : 0;
         s->dms = dms;
         if (dms > 0 && s->fn_avail) {
             uint64_t asz = 0;
             int64_t aphys = -1;
-            s->avail_rc = ((avail_t)s->fn_avail)(0, dms, 0x200000, &asz, &aphys);
+            s->avail_rc = ((avail_t)s->fn_avail)(0, dms, 0x200000, &aphys, &asz);
             s->avail_size = asz;
             s->avail_phys = aphys;
         }
@@ -223,7 +223,7 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
  * is valid. Forwards to the resolved implementation (stored by m2inj) and logs the request, the rc,
  * the physical result, and the largest free run immediately after the call. */
 typedef int32_t (*h2_alloc_t)(int64_t, int64_t, uint64_t, uint64_t, int32_t, int64_t *);
-typedef int32_t (*h2_avail_t)(int64_t, int64_t, uint64_t, uint64_t *, int64_t *);
+typedef int32_t (*h2_avail_t)(int64_t, int64_t, uint64_t, int64_t *, uint64_t *);
 
 __attribute__((section(".hook2text"), used, noinline)) uint64_t
 hook2(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
@@ -245,7 +245,7 @@ hook2(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
         if (s->fn_avail && s->dms > 0) {
             uint64_t asz = 0;
             int64_t aph = 0;
-            const int32_t arc = ((h2_avail_t)s->fn_avail)(0, (int64_t)s->dms, 0x200000, &asz, &aph);
+            const int32_t arc = ((h2_avail_t)s->fn_avail)(0, (int64_t)s->dms, 0x200000, &aph, &asz);
             x->avail_rc = arc;
             x->avail_size = asz;
             x->avail_phys = aph;

@@ -15,22 +15,26 @@
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-const uint RW = 2560u, RH = 1440u, RN = RW * RH;
-const float S = 1.5;
-const float NEAR = 0.05;
+const uint MAX_RW = 2560u, MAX_RH = 1440u, RN = MAX_RW * MAX_RH;
 
 layout(push_constant) uniform PC
 {
-    uint seq;    // the frame this block is for (j)
-    uint ntimes; // generated frames (1 or 2)
-    float t0;    // their times
+    uint seq;      // the frame this block is for (j)
+    uint ntimes;   // generated frames (1 or 2)
+    float t0;      // their times
     float t1;
-    float t;     // resolve: this one's time
-    uint half_;  // resolve / pyramid: which time (0, 1)
-    uint hud_mask; // resolve: bit 0 = the fixed HUD rectangles are not interpolated (/data/gta6-fg-nohudmask turns it
-                   //   off); bit 1 = the display buffers are 10-bit (HDR output): see px()
-    uint stale;  // snap: bit 0 = the game sent no new motion lately (a menu: its upscaler does not run) -> tag STALE;
-                 //       bit 1 = this frame starts a camera cut (the game reset its upscaler's history) -> tag CUT
+    float t;       // resolve: this one's time
+    uint half_;    // resolve / pyramid: which time (0, 1)
+    uint hud_mask; // resolve: bit 0 = fixed HUD rectangles (/data/gta6-fg-nohudmask turns it off);
+                   //          bit 1 = 10-bit HDR display buffers
+    uint stale;    // snap: bit 0 = STALE (menu), bit 1 = CUT (camera cut)
+    uint rw;       // active render width  (<= MAX_RW; pass 4: src_w; pass 5: fine_w)
+    uint rh;       // active render height (<= MAX_RH; pass 4: src_h; pass 5: fine_h)
+    uint dw;       // pass 4: dst_w; pass 5: parent_w
+    uint dh;       // pass 4: dst_h; pass 5: parent_h
+    float sx;      // output_w / float(rw)
+    float sy;      // output_h / float(rh)
+    float near_z;  // live camera near plane in metres (upscaler input +0x40)
 } pc;
 
 uint slot_of(uint frame) { return frame % 3u; }
@@ -48,16 +52,16 @@ layout(std430, set = 0, binding = 3) buffer Tags { uint tag[4]; } tags;
 void main()
 {
     const uvec2 o = gl_GlobalInvocationID.xy;
-    if (o.x >= RW || o.y >= RH)
+    if (o.x >= pc.rw || o.y >= pc.rh)
         return;
     const vec2 mv = texelFetch(motion_tex, ivec2(o), 0).xy;
     const float d = texelFetch(depth_tex, ivec2(o), 0).x;
     const uint slot = slot_of(pc.seq + 1u);
-    snap.px[slot * RN + o.y * RW + o.x] = uvec2(packHalf2x16(mv), floatBitsToUint(d));
+    snap.px[slot * RN + o.y * MAX_RW + o.x] = uvec2(packHalf2x16(mv), floatBitsToUint(d));
     if (o.x == 0u && o.y == 0u)
         tags.tag[slot] = (pc.seq + 1u) | ((pc.stale & 1u) != 0u ? STALE : ((pc.stale & 2u) != 0u ? CUT : 0u));
 }
-#elif PASS == 1 // ---------------- prep: dilate frame j's motion by nearest depth; clear keys + level 0 ----------------
+#elif PASS == 1 // ---------------- prep: 5-tap depth-step dilation; clear active keys + level 0 ----------------
 layout(std430, set = 0, binding = 0) readonly buffer Snap { uvec2 px[]; } snap;
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dil;
 layout(std430, set = 0, binding = 2) writeonly buffer Keys { uint k[]; } keys;
@@ -66,29 +70,35 @@ layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D lvl0b;
 void main()
 {
     const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    if (o.x >= int(RW) || o.y >= int(RH))
+    if (o.x >= int(pc.rw) || o.y >= int(pc.rh))
         return;
     const uint base = slot_of(pc.seq) * RN;
-    float bd = -1.0;
-    vec2 bm = vec2(0.0);
-    for (int dy = -1; dy <= 1; ++dy)
-        for (int dx = -1; dx <= 1; ++dx)
+    const ivec2 lim = ivec2(int(pc.rw) - 1, int(pc.rh) - 1);
+    const uvec2 w0 = snap.px[base + uint(o.y) * MAX_RW + uint(o.x)];
+    const float d0 = uintBitsToFloat(w0.y);
+    float bd = (d0 > 0.0) ? d0 : 0.0;
+    vec2 bm = unpackHalf2x16(w0.x);
+    const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+    for (int k = 0; k < 4; ++k)
+    {
+        const ivec2 q = clamp(o + offs[k], ivec2(0), lim);
+        const uvec2 w = snap.px[base + uint(q.y) * MAX_RW + uint(q.x)];
+        const float d = uintBitsToFloat(w.y);
+        if (d > bd * 1.015 + 1e-5)
         {
-            const ivec2 q = clamp(o + ivec2(dx, dy), ivec2(0), ivec2(RW - 1u, RH - 1u));
-            const uvec2 w = snap.px[base + uint(q.y) * RW + uint(q.x)];
-            const float d = uintBitsToFloat(w.y);
-            if (d > bd)
-            {
-                bd = d;
-                bm = unpackHalf2x16(w.x);
-            }
+            bd = d;
+            bm = unpackHalf2x16(w.x);
         }
-    imageStore(dil, o, vec4(bm, max(bd, 0.0), 1.0));
-    const uint i = uint(o.y) * RW + uint(o.x);
+    }
+    imageStore(dil, o, vec4(bm, bd, 1.0));
+    const uint i = uint(o.y) * MAX_RW + uint(o.x);
     keys.k[i] = 0u;
-    keys.k[RN + i] = 0u;
     imageStore(lvl0a, o, vec4(0.0));
-    imageStore(lvl0b, o, vec4(0.0));
+    if (pc.ntimes > 1u)
+    {
+        keys.k[RN + i] = 0u;
+        imageStore(lvl0b, o, vec4(0.0));
+    }
 }
 #elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
 layout(set = 0, binding = 0, rgba16f) uniform readonly image2D dil;
@@ -103,9 +113,9 @@ void splat(uint which, vec2 pos, uint key, vec4 v)
     for (int j = 0; j < 4; ++j)
     {
         const ivec2 q = f + ivec2(j & 1, j >> 1);
-        if (q.x < 0 || q.y < 0 || q.x >= int(RW) || q.y >= int(RH))
+        if (q.x < 0 || q.y < 0 || q.x >= int(pc.rw) || q.y >= int(pc.rh))
             continue;
-        const uint i = which * RN + uint(q.y) * RW + uint(q.x);
+        const uint i = which * RN + uint(q.y) * MAX_RW + uint(q.x);
 #if PASS == 2
         atomicMax(keys.k[i], key);
 #else
@@ -122,7 +132,7 @@ void splat(uint which, vec2 pos, uint key, vec4 v)
 void main()
 {
     const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    if (o.x >= int(RW) || o.y >= int(RH))
+    if (o.x >= int(pc.rw) || o.y >= int(pc.rh))
         return;
     const vec4 v = imageLoad(dil, o);
     const uint key = floatBitsToUint(max(v.z, 0.0)) + 1u; // reversed-Z: larger = nearer; +1 so the sky (0) still counts
@@ -131,45 +141,108 @@ void main()
     if (pc.ntimes > 1u)
         splat(1u, vec2(o) + (1.0 - pc.t1) * v.xy, key, w);
 }
-#elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
+#elif PASS == 4 // ---------------- pyramid down: background-layer average without sky/occluder hijack -----------
 layout(set = 0, binding = 0, rgba16f) uniform readonly image2D src;
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst;
 void main()
 {
     const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    const ivec2 dsz = imageSize(dst), ssz = imageSize(src);
+    const ivec2 dsz = ivec2(int(pc.dw), int(pc.dh)), ssz = ivec2(int(pc.rw), int(pc.rh));
     if (o.x >= dsz.x || o.y >= dsz.y)
         return;
-    vec4 best = vec4(0.0);
+    vec4 v_arr[4];
+    bool ok_arr[4];
     float bd = 1e30;
     for (int j = 0; j < 4; ++j)
     {
         const ivec2 q = o * 2 + ivec2(j & 1, j >> 1);
         if (q.x >= ssz.x || q.y >= ssz.y)
-            continue;
-        const vec4 v = imageLoad(src, q);
-        if (v.w > 0.5 && v.z < bd)
         {
-            bd = v.z;
-            best = v;
+            ok_arr[j] = false;
+            v_arr[j] = vec4(0.0);
+            continue;
         }
+        const vec4 v = imageLoad(src, q);
+        v_arr[j] = v;
+        ok_arr[j] = (v.w > 0.5);
+        if (ok_arr[j] && v.z < bd)
+            bd = v.z;
+    }
+    vec4 best = vec4(0.0);
+    if (bd < 1e29)
+    {
+        float non_sky_min = 1e30;
+        int non_sky_cnt = 0;
+        for (int j = 0; j < 4; ++j)
+            if (ok_arr[j] && v_arr[j].z > 1e-5)
+            {
+                non_sky_min = min(non_sky_min, v_arr[j].z);
+                non_sky_cnt++;
+            }
+        const float ref_z = (dsz.x < 640 && non_sky_cnt >= 2) ? non_sky_min : bd;
+        const float z_cap = ref_z * 1.35 + 0.0008;
+        vec3 acc = vec3(0.0);
+        float wsum = 0.0;
+        for (int j = 0; j < 4; ++j)
+        {
+            if (!ok_arr[j])
+                continue;
+            if (ref_z > 1e-5 && v_arr[j].z <= 1e-5)
+                continue;
+            if (v_arr[j].z <= z_cap)
+            {
+                acc += v_arr[j].xyz;
+                wsum += 1.0;
+            }
+        }
+        if (wsum > 0.0)
+            best = vec4(acc / wsum, 1.0);
     }
     imageStore(dst, o, best);
 }
-#elif PASS == 5 // ---------------- pyramid up: a hole takes its parent ----------------
+#elif PASS == 5 // ---------------- pyramid up: smooth 2x2 bilinear background fill into holes -------------------
 layout(set = 0, binding = 0, rgba16f) uniform image2D fine;
 layout(set = 0, binding = 1, rgba16f) uniform readonly image2D parent;
 void main()
 {
     const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    const ivec2 sz = imageSize(fine);
+    const ivec2 sz = ivec2(int(pc.rw), int(pc.rh));
     if (o.x >= sz.x || o.y >= sz.y)
         return;
     if (imageLoad(fine, o).w > 0.5)
         return;
-    const vec4 p = imageLoad(parent, min(o / 2, imageSize(parent) - 1));
-    if (p.w > 0.5)
-        imageStore(fine, o, vec4(p.xyz, 1.0));
+    const ivec2 psz = max(ivec2(int(pc.dw), int(pc.dh)), ivec2(1));
+    const vec2 pf = (vec2(o) + 0.5) * 0.5 - 0.5;
+    const ivec2 p0 = ivec2(floor(pf));
+    const vec2 frac_p = pf - vec2(p0);
+    vec4 pv[4];
+    float pw[4];
+    float pmin = 1e30;
+    for (int j = 0; j < 4; ++j)
+    {
+        const ivec2 pq = clamp(p0 + ivec2(j & 1, j >> 1), ivec2(0), psz - 1);
+        const vec4 v = imageLoad(parent, pq);
+        pv[j] = v;
+        const float wx = (j & 1) != 0 ? frac_p.x : (1.0 - frac_p.x);
+        const float wy = (j >> 1) != 0 ? frac_p.y : (1.0 - frac_p.y);
+        pw[j] = (v.w > 0.5) ? (wx * wy + 1e-4) : 0.0;
+        if (v.w > 0.5 && v.z < pmin)
+            pmin = v.z;
+    }
+    if (pmin < 1e29)
+    {
+        const float z_cap = pmin * 1.45 + 0.001;
+        vec3 acc = vec3(0.0);
+        float wsum = 0.0;
+        for (int j = 0; j < 4; ++j)
+            if (pw[j] > 0.0 && pv[j].z <= z_cap)
+            {
+                acc += pv[j].xyz * pw[j];
+                wsum += pw[j];
+            }
+        if (wsum > 0.0)
+            imageStore(fine, o, vec4(acc / wsum, 1.0));
+    }
 }
 #elif PASS == 6 || PASS == 7 // ---------------- resolve: the generated frame at time t, at 4K (7: its HUD check) -------
 layout(set = 0, binding = 0) uniform sampler2D frameA; // frame j-1 (t = 0)
@@ -183,7 +256,7 @@ layout(std430, set = 0, binding = 5) buffer Tags { uint tag[4]; } tags;
 layout(std430, set = 0, binding = 5) readonly buffer Tags { uint tag[4]; } tags;
 #endif
 layout(set = 0, binding = 6, rgba8) uniform writeonly image2D outImg;
-float metres(float d) { return d > 0.0 ? NEAR / d : 1e5; }
+float metres(float d) { return d > 0.0 ? pc.near_z / d : 1e5; }
 /* HDR output: the game's display buffers are then 2:10:10:10 packed words, not four bytes. The frame images stay
  * R8G8B8A8 (the same 32 bits a pixel; the driver takes no 10-bit storage image), so the shader unpacks them itself:
  * the four bytes back into the word, its three 10-bit channels, the 2-bit alpha. Colours are kept in "8-bit units"
@@ -335,12 +408,14 @@ void main()
         imageStore(outImg, p, texelFetch(frameB, p, 0));
         return;
     }
+    const vec2 S2 = vec2(pc.sx, pc.sy);
+    const ivec2 rlim = ivec2(int(pc.rw) - 1, int(pc.rh) - 1);
     const vec2 fsz = vec2(textureSize(frameA, 0));
-    const ivec2 r = clamp(ivec2(vec2(p) / S), ivec2(0), ivec2(RW - 1u, RH - 1u));
-    const vec4 v = imageLoad(lvl0, r);
-    const vec2 m = v.xy * S;
-    const bool hole = keys.k[pc.half_ * RN + uint(r.y) * RW + uint(r.x)] == 0u;
     const vec2 c = vec2(p) + 0.5;
+    const ivec2 r = clamp(ivec2(c / S2), ivec2(0), rlim);
+    const vec4 v = imageLoad(lvl0, r);
+    const vec2 m = v.xy * S2;
+    const bool hole = keys.k[pc.half_ * RN + uint(r.y) * MAX_RW + uint(r.x)] == 0u;
     const vec2 qA = c + pc.t * m;
     const vec2 qB = c - (1.0 - pc.t) * m;
     const vec4 cA = bilinear(frameA, qA, fsz);
@@ -348,52 +423,89 @@ void main()
     const vec2 lim = vec2(osz);
     const bool inA = all(greaterThanEqual(qA, vec2(0.0))) && all(lessThan(qA, lim));
     const bool inB = all(greaterThanEqual(qB, vec2(0.0))) && all(lessThan(qB, lim));
-    bool visA = inA;
     const uint prev = pc.seq - 1u;
-    if (visA && (tags.tag[slot_of(prev)] & ~CUT) == prev)
+    const bool prev_ok = (tags.tag[slot_of(prev)] & ~CUT) == prev;
+
+    float wA = 1.0 - pc.t;
+    bool both_vis = false;
+    if (hole)
     {
-        /* is the point hidden in A by something nearer? (frame j-1's depth, snapshotted two blocks ago) */
-        const ivec2 ra = clamp(ivec2(qA / S), ivec2(0), ivec2(RW - 1u, RH - 1u));
-        const float dA = uintBitsToFloat(snap.px[slot_of(prev) * RN + uint(ra.y) * RW + uint(ra.x)].y);
-        /* polish round 1 (HANDOFF item 52): tighter (a car's bumper is only ~7 % nearer than the road just behind
-         * it: 0.9 / 0.15 m let it through) and two-sided (A showing something much FARTHER than the point there
-         * means the point was not there). Offline: deck frame 2851 error 17.28 -> 16.70, driving unchanged. */
-        const float zA = metres(dA), zP = metres(v.z);
-        visA = zA > zP * 0.97 - 0.05 && zA < zP * 1.3 + 1.0;
+        /* Disocclusion hole: nothing in frameB landed here at time t, so qB in frameB hits the
+         * foreground occluder. Compare frameA depth against frameB's occluder depth instead of
+         * falling back to a 50% ghost blend of cB. */
+        if (inA && !inB)
+            wA = 1.0;
+        else if (!inA && inB)
+            wA = 0.0;
+        else if (inA && prev_ok)
+        {
+            const ivec2 ra = clamp(ivec2(qA / S2), ivec2(0), rlim);
+            const ivec2 rb = clamp(ivec2(qB / S2), ivec2(0), rlim);
+            const float dA = uintBitsToFloat(snap.px[slot_of(prev) * RN + uint(ra.y) * MAX_RW + uint(ra.x)].y);
+            const float dB = uintBitsToFloat(snap.px[slot_of(pc.seq) * RN + uint(rb.y) * MAX_RW + uint(rb.x)].y);
+            const float zA = metres(dA), zB = metres(dB);
+            wA = (zA >= zB * 0.96 - 0.03) ? 1.0 : 0.0;
+        }
+        else if (inA)
+            wA = 1.0;
     }
-    bool visB = !hole && inB;
+    else
+    {
+        bool visA = inA;
+        if (visA && prev_ok)
+        {
+            const ivec2 ra = clamp(ivec2(qA / S2), ivec2(0), rlim);
+            const uvec2 sa = snap.px[slot_of(prev) * RN + uint(ra.y) * MAX_RW + uint(ra.x)];
+            const vec2 mvA = unpackHalf2x16(sa.x);
+            const float zA = metres(uintBitsToFloat(sa.y)), zP = metres(v.z);
+            visA = zA > zP * 0.985 - 0.02 && zA < zP * 1.35 + 2.0;
+            /* Motion-vector occlusion: catches character feet / vehicle tires & bumper against the road
+             * where zA ≈ zP but mvA strongly disagrees with v.xy. */
+            if (visA && zA < zP * 1.05 + 0.30)
+            {
+                const float vlen = max(length(v.xy), length(mvA));
+                if (vlen > 3.0 && length(mvA - v.xy) > max(3.5, 0.45 * vlen))
+                    visA = false;
+            }
+        }
+        const bool visB = inB;
+        both_vis = visA && visB;
+        wA = both_vis ? (1.0 - pc.t) : (visA ? 1.0 : (visB ? 0.0 : (1.0 - pc.t)));
+    }
     /* the world next to the minimap (owner 2026-11-29 videos: white speckles, then a second panel offset down-left,
      * along its edges once the box shrank to the panel): a warped sample that lands on the panel carries the panel's
      * colours, so it gets no weight even when the other sample is a hole or hidden; when both land there, the nearer
      * real frame below. Two pixels grown for the bilinear footprint. */
     bool panelA = false, panelB = false;
-    if (map_up && (on_minimap(qA, 2.0) || on_minimap(qB, 2.0)))
+    if (map_up)
     {
         panelA = on_minimap(qA, 2.0);
         panelB = on_minimap(qB, 2.0);
-        visA = visA && !panelA;
-        visB = visB && !panelB;
     }
-    float wA = (visA && visB) ? 1.0 - pc.t : (visA ? 1.0 : (visB ? 0.0 : 1.0 - pc.t));
     if (panelA != panelB)
         wA = panelA ? 0.0 : 1.0;
+    both_vis = both_vis && !panelA && !panelB;
     vec4 o = cA * wA + cB * (1.0 - wA);
-    /* the HUD: the same at the same place in A and B while the scene moves under it -> keep it in place */
+
+    /* Screen-space HUD and stationary shadow consistency.
+     * In HDR10 ST.2084 PQ, 5..250 nits spans ~0.33 of [0,1], so scale PQ differences by 2.15x
+     * to match SDR 8-bit perceptual contrast thresholds, and blend smoothly to avoid edge speckle. */
+    const float pq_scale = hdr() ? 2.15 : 1.0;
     const vec4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
     const vec3 dd = abs(a0.rgb - b0.rgb);
-    const float du = max(dd.r, max(dd.g, dd.b));
-    if (du < 3.0 && length(m) > 2.0)
+    const float du = max(dd.r, max(dd.g, dd.b)) * pq_scale;
+    const float mlen = length(m);
+    if (du < 4.5 && mlen > 2.0)
         o = (a0 + b0) * 0.5;
-    /* overlays the game's vectors do not describe (the minimap's moving map, owner 2026-11-28; HUD markers): where
-     * both warped samples are valid but clearly disagree while the same place barely changed, the same place wins.
-     * Strict on purpose: offline (mvfg_proto.py --consistency 2) it fires on 2-3.5 % of world pixels and lowers the
-     * error slightly; the loose version (14-21 %) raised it. */
-    else if (visA && visB)
+    else if (both_vis && mlen > 3.0)
     {
         const vec3 dwv = abs(cA.rgb - cB.rgb);
-        const float dw = max(dwv.r, max(dwv.g, dwv.b));
-        if (du < 0.25 * dw && du < 24.0 && dw > 48.0)
-            o = a0 * (1.0 - pc.t) + b0 * pc.t;
+        const float dw = max(dwv.r, max(dwv.g, dwv.b)) * pq_scale;
+        const float w_ratio = clamp((0.32 * dw - du) / max(0.12 * dw, 1.0), 0.0, 1.0);
+        const float w_du    = clamp((26.0 - du) / 10.0, 0.0, 1.0);
+        const float w_dw    = clamp((dw - 32.0) / 16.0, 0.0, 1.0);
+        const float w_stay  = w_ratio * w_du * w_dw;
+        o = mix(o, a0 * (1.0 - pc.t) + b0 * pc.t, w_stay);
     }
     if (panelA && panelB)
         o = pc.t < 0.5 ? a0 : b0;
