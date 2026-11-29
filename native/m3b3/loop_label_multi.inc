@@ -511,7 +511,7 @@ static void do_frame(const label_slot &f, uint64_t seq, bool generate)
     }
     const uint32_t gens = g_gens;
     const uint32_t target = (uint32_t)(seq & 1);
-    const void *src = (const void *)(uintptr_t)g_game_bufs[f.buf & 1];
+    const void *src = (const void *)(uintptr_t)game_buf(f.buf);
     void *frame = g_backend->FrameMapped(); /* this frame's image, captured before Record moves on */
     g_frame_mapped = frame != nullptr;
     if (!frame || !src || gens == 0) /* gens 0 (the live switch): the real frame only, no LSFG at all */

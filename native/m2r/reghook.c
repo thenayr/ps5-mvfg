@@ -168,7 +168,9 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         struct vbuf ext[14];
         for (uint64_t i = 0; i < gc; i++) {
             ext[i] = gb[i];
-            if (i < 2 && !s->expanded)
+            /* every registration: with HDR output on 13.60 the game's third registration brings a NEW buffer 0
+             * (0x10cbe00000; buffer 1 is the old buffer 0), so the module reads these live per frame */
+            if (i < 2)
                 s->game_bufs[i] = gb[i].data;
         }
         for (uint64_t i = 0; i < n; i++) {

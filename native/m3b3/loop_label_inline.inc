@@ -806,7 +806,7 @@ static void direct_frame(const label_slot &f, uint64_t seq)
     if (f.label)
         (void)wait_label(f.label);
     raise_copy_flag(seq);
-    const void *src = (const void *)(uintptr_t)g_game_bufs[f.buf & 1];
+    const void *src = (const void *)(uintptr_t)game_buf(f.buf);
     g_direct_frames++;
     __atomic_store_n(&g_present_started, seq, __ATOMIC_RELEASE);
     present_now(present_job{f, seq, 0, 0, src, true});
@@ -841,7 +841,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         g_rate_calls++;
     }
     const uint32_t gens = g_gens;
-    const void *src = (const void *)(uintptr_t)g_game_bufs[f.buf & 1];
+    const void *src = (const void *)(uintptr_t)game_buf(f.buf);
     /* run 230716: the first frame after arming goes out real-only, straight; LSFG starts its history over */
     if (first || gens == 0 || !g_inline_on || !sceAgcCbNop || !src || !g_backend->FrameMapped() || !g_copy_flag)
     {

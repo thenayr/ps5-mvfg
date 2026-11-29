@@ -224,7 +224,12 @@ static VkCommandBuffer g_cmd = VK_NULL_HANDLE;
 static uint32_t g_qf = 0;
 
 static uint64_t g_orig_setflip = 0;
-static uint64_t g_game_bufs[2] = {0, 0};
+/* the game's two display buffers, read live from the reghook's struct: the game may register new ones later (13.60
+ * with HDR output: a new buffer 0 at its third registration), and the reghook records every registration */
+static inline uint64_t game_buf(uint32_t i)
+{
+    return ((volatile struct reg_shared *)REG_STRUCT_ADDR)->game_bufs[i & 1u];
+}
 static uint64_t g_our_bufs[4] = {0, 0, 0, 0};
 static uint64_t g_our_start = 2;
 static uint64_t g_buf_bytes = BUF_BYTES_EXPECTED;
@@ -1978,8 +1983,6 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
             }
             usleep(500000);
         }
-        g_game_bufs[0] = reg->game_bufs[0];
-        g_game_bufs[1] = reg->game_bufs[1];
         for (int i = 0; i < 4; i++)
             g_our_bufs[i] = reg->buf_virt[i];
         g_our_start = reg->our_start;

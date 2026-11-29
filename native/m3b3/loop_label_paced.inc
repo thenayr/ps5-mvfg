@@ -164,7 +164,7 @@ static void do_frame(const label_slot &f, bool generate)
     if (f.label)
         (void)wait_label(f.label);
     const uint64_t t0 = tsc();
-    const void *src = (const void *)(uintptr_t)g_game_bufs[f.buf & 1];
+    const void *src = (const void *)(uintptr_t)game_buf(f.buf);
     void *frame = g_backend->FrameMapped(); /* Input(count): this frame's image, captured before Record */
     g_frame_mapped = frame != nullptr;
     if (!frame || !src)

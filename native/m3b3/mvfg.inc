@@ -44,7 +44,7 @@ static int g_fg_hdr_votes = 0;
  * sampled byte >= 0xc0 and not nearly all 0xff. Read-only, 4096 pixels spread over the buffer. */
 static int mvfg_detect_hdr(void)
 {
-    const volatile uint8_t *b = (const volatile uint8_t *)(uintptr_t)g_game_bufs[0];
+    const volatile uint8_t *b = (const volatile uint8_t *)(uintptr_t)game_buf(0);
     if (!b)
         return -1;
     const uint32_t npx = 3840u * 2176u, n = 4096u;
