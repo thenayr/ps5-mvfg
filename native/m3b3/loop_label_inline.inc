@@ -25,6 +25,8 @@ struct label_slot
 {
     uint64_t handle, buf, mode, arg;
     uint32_t label;
+    uint32_t near_bits;  /* VR step 3: the frame's near plane (upscaler inputs +0x40; its apply ran just before) */
+    uint32_t cam_latest; /* VR step 3: the newest camera call then (vr.inc g_vr_cam_seq) */
 };
 static label_slot g_lslots[FLIP_RING];
 static volatile uint64_t g_worker_done = 0; /* the last seq the worker finished (worker writes) */
@@ -641,7 +643,7 @@ static void present_now(const present_job &j)
     const bool to_headset = j.stereo && g_vr_mode_on;
     if (to_headset)
     {
-        vr_enqueue_block(j.seq, j.vr_first, j.vr_n);
+        vr_enqueue_block(j.vr_first, j.vr_n);
         shown = j.vr_n - (j.vr_real_last ? 1u : 0u);
         g_submit_ok += shown;
     }
@@ -936,6 +938,12 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
             round_gens = ngen >= 2u ? 2u : 1u; /* none planned: one, unshown (the round's snapshot runs regardless) */
         const float t0 = vr ? (ngen ? tg[0] : 0.5f) : (round_gens == 2u ? 1.0f / 3.0f : 0.5f);
         const float t1 = vr && ngen > 1u ? tg[1] : 2.0f / 3.0f;
+        if (vr)
+            vr_block_head(seq, f.near_bits, f.cam_latest); /* step 3: before the generator, which takes the head's turn out */
+        else
+            g_fg_head.on = false;
+        g_fg_stab_on = vr && g_vr_steady < 1.0f; /* the eye pairs' depth, steadied over frames (mvfg.comp PASS 1) */
+        g_fg_stab_new = g_vr_steady;
 #elif G6_MVFG
         const float t0 = gens == 2u ? 1.0f / 3.0f : 0.5f, t1 = 2.0f / 3.0f;
 #endif
@@ -956,13 +964,15 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
                 uint64_t f;
                 if (plan.t[i] >= 1.0f)
                 {
-                    f = vr_record_pair(cmd, target, -1);
+                    f = vr_record_pair(cmd, target, -1, 1.0f);
                     vr_real_last = true;
                 }
+                else if (g_hide_gens)
+                    continue; /* the A/B shows the real frame only (present thread): its pair is all there is to draw */
                 else if (gi < 2u)
-                    f = vr_record_pair(cmd, target, (int)gi++);
+                    f = vr_record_pair(cmd, target, (int)gi++, plan.t[i]);
                 else if (mvfg_record_extra(cmd, seq, target, plan.t[i]))
-                    f = vr_record_pair(cmd, target, 0);
+                    f = vr_record_pair(cmd, target, 0, plan.t[i]);
                 else
                     continue;
                 if (vr_n++ == 0)
@@ -1071,8 +1081,8 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
         if (g_last_flip_tsc != 0)
         {
 #if G6_VR
-            /* VR mode: the headset's rate / 3 (vr.inc, g_vr_game_period) */
-            const uint64_t due = g_last_flip_tsc + (g_vr_game_period ? g_vr_game_period : g_period_ticks);
+            /* VR mode: the headset's rate / 3, on the VR port's vblank grid (vr.inc, vr_game_due) */
+            const uint64_t due = g_vr_game_period ? vr_game_due(g_last_flip_tsc) : g_last_flip_tsc + g_period_ticks;
 #else
             const uint64_t due = g_last_flip_tsc + g_period_ticks;
 #endif
@@ -1180,6 +1190,10 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
                 slot->mode = d;
                 slot->arg = e;
                 slot->label = (uint32_t)n;
+#if G6_VR
+                slot->near_bits = (uint32_t)g_mv_in[8]; /* the tag of the camera this frame was drawn from (vr.inc) */
+                slot->cam_latest = __atomic_load_n(&g_vr_cam_seq, __ATOMIC_RELAXED);
+#endif
 #if G6_MVVIEW
                 mvview_on_flip(n); /* frame n's inputs (its apply ran earlier in this frame), for the calibration */
 #endif

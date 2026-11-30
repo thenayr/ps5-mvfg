@@ -345,6 +345,70 @@ static int wait_for_world(pid_t pid, uintptr_t base) {
     return world;
 }
 
+/* VR step 3 (reg_shared.h VR_VA_CAM_*): the jump into the camera stub. Inert until the module arms the slot, so it goes
+ * in for every launch; a site or cave not as expected leaves the game untouched (head tracking then stays off). The
+ * stub (S = VR_VA_CAM_STUB, code pages are execute-only: it reads only the slot, in our data):
+ *   S+0   cmp qword [rip -> slot], 0     48 83 3d rel32 00
+ *   S+8   je S+16                        74 06
+ *   S+10  jmp qword [rip -> slot]        ff 25 rel32           the module's vr_cam_entry
+ *   S+16  mov rax, [rbx+0x258]           48 8b 83 58 02 00 00  the replaced instruction
+ *   S+23  jmp site+7                     e9 rel32
+ * and the site: jmp S, nop, nop. The site goes in with the game stopped (an instruction half-written could run). */
+static void install_cam_hook(pid_t pid, uintptr_t base) {
+    static const uint8_t ORIG[VR_CAM_SITE_LEN] = {0x48, 0x8b, 0x83, 0x58, 0x02, 0x00, 0x00};
+    const uintptr_t site = base + VR_VA_CAM_SITE, stub = base + VR_VA_CAM_STUB, slot = base + VR_VA_CAM_SLOT;
+    uint8_t code[VR_CAM_STUB_LEN] = {0x48, 0x83, 0x3d, 0, 0, 0, 0, 0x00, 0x74, 0x06, 0xff, 0x25, 0, 0, 0, 0,
+                                     0x48, 0x8b, 0x83, 0x58, 0x02, 0x00, 0x00, 0xe9, 0, 0, 0, 0};
+    uint8_t jump[VR_CAM_SITE_LEN] = {0xe9, 0, 0, 0, 0, 0x90, 0x90};
+    const int32_t r_cmp = (int32_t)((int64_t)slot - (int64_t)(stub + 8u));
+    const int32_t r_jmp = (int32_t)((int64_t)slot - (int64_t)(stub + 16u));
+    const int32_t r_back = (int32_t)((int64_t)(site + VR_CAM_SITE_LEN) - (int64_t)(stub + VR_CAM_STUB_LEN));
+    const int32_t r_site = (int32_t)((int64_t)stub - (int64_t)(site + 5u));
+    memcpy(code + 3, &r_cmp, 4);
+    memcpy(code + 12, &r_jmp, 4);
+    memcpy(code + 24, &r_back, 4);
+    memcpy(jump + 1, &r_site, 4);
+    uint8_t now_site[VR_CAM_SITE_LEN], now_stub[VR_CAM_STUB_LEN];
+    uint64_t now_slot = 0;
+    if (rd(pid, site, now_site, sizeof(now_site)) != 0 || rd(pid, stub, now_stub, sizeof(now_stub)) != 0 ||
+        rd(pid, slot, &now_slot, 8) != 0) {
+        out("head tracking: could not read the camera site: not installed\n");
+        return;
+    }
+    int stub_free = 1;
+    for (size_t i = 0; i < sizeof(now_stub); i++)
+        stub_free = stub_free && now_stub[i] == 0;
+    if (memcmp(now_site, ORIG, sizeof(ORIG)) != 0 || !stub_free || now_slot != 0) {
+        out("head tracking: the camera site (%02x %02x %02x ..), its stub's room (%s) or slot (%#lx) is not as expected "
+            "(another patch there?): not installed\n",
+            now_site[0], now_site[1], now_site[2], stub_free ? "free" : "IN USE", (unsigned long)now_slot);
+        return;
+    }
+    if (wr(pid, stub, code, sizeof(code)) != 0) {
+        out("head tracking: could not write the camera stub: not installed\n");
+        return;
+    }
+    const int stopped = (kill(pid, SIGSTOP) == 0);
+    if (stopped)
+        for (int i = 0; i < 50 && proc_stopped(pid) != 1; i++)
+            sleep_ms(2);
+    const int site_ok = wr(pid, site, jump, sizeof(jump)) == 0;
+    if (stopped)
+        for (int i = 0; i < 10; i++) {
+            kill(pid, SIGCONT);
+            sleep_ms(3);
+            if (proc_stopped(pid) == 0)
+                break;
+        }
+    const uint64_t magic = VR_CAM_OK_MAGIC;
+    if (!site_ok || wr(pid, base + VR_VA_CAM_OK, &magic, 8) != 0) {
+        out("head tracking: could not write the camera site%s: off\n", site_ok ? "'s marker" : "");
+        return;
+    }
+    out("head tracking: camera hook in (site %#x -> stub %#x, slot %#x; the module arms it while "
+        "/data/gta6-fg-vr-head exists)\n", VR_VA_CAM_SITE, VR_VA_CAM_STUB, VR_VA_CAM_SLOT);
+}
+
 static void av_gate_service(int game_running);
 
 /* one GTA VI launch, from the launch hook to the module load; "gta6-fg: done" ends each launch's log */
@@ -397,6 +461,7 @@ static void one_launch(void) {
             (unsigned long)rs.seen_calls);
         return;
     }
+    install_cam_hook(pid, base);
     const int r = m3b3c_main();
     watch_registrations(pid, base, "during the module load");
 #if !ONE_60 /* the 30->60 module has no apply hook to publish the inputs */

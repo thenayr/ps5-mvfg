@@ -77,6 +77,23 @@
 #define REG_SHARED_PAGE 0x1000u
 #define ALLOC_VA_SHARED (REG_VA_SHARED + REG_SHARED_PAGE) /* alloc_shared (m3b2/alloc_shared.h, 0x220) */
 #define ONE_VA_COUNT (LAYOUT_DATA_END - 8u) /* the world-wait stub's call counter */
+/* VR step 3 (the game camera follows the head, VR-DESIGN.md §6): native/one writes, after the world check, a jump at
+ * VR_VA_CAM_SITE in GTA's camera-to-viewport function (0xa776f0) into a 28-byte stub at VR_VA_CAM_STUB. The stub
+ * runs the replaced instruction and goes on unless VR_VA_CAM_SLOT holds the module's entry (vr.inc vr_cam_entry),
+ * which turns the function's stack copy of the camera frame by the head pose. VR_VA_CAM_OK holds VR_CAM_OK_MAGIC once
+ * all of it is in: the module arms the slot only then. The stub sits in the text's spare room past a local "Prone"
+ * patch (0x8f6be60..0x8f6bf07) and a local "No clothing" (0x8f6bf10..0x8f6bf68), before VI-Patch's FOV
+ * (0x8f6bfa8); the slot and marker in our data between the published inputs (0xd8 bytes) and reg_shared. */
+#define VR_VA_CAM_SITE 0xa784ccu   /* mov rax, [rbx+0x258] (7 bytes): the stack frame is complete, none of it used yet */
+#define VR_CAM_SITE_LEN 7u
+#define VR_VA_CAM_STUB 0x8f6bf70u
+#define VR_CAM_STUB_LEN 28u
+#define VR_VA_CAM_SLOT (REG_VA_SHARED - 0x10u)
+#define VR_VA_CAM_OK (REG_VA_SHARED - 0x8u)
+#define VR_CAM_OK_MAGIC UINT64_C(0x314b4f4d41435256) /* "VRCAMOK1" */
+_Static_assert(MV_VA_PUB + 0xd8u <= VR_VA_CAM_SLOT, "the camera hook's slot overlaps the published inputs");
+_Static_assert(VR_VA_CAM_STUB >= 0x8f6bf68u && VR_VA_CAM_STUB + VR_CAM_STUB_LEN <= 0x8f6bfa8u,
+               "the camera stub is not in the free spare room");
 /* hook2's fixed offset in the reghook blob (reghook.ld places it, build.sh checks it, m2inj arms cave + this).
  * 0xC80, not the original 0xC00: reg_entry grew past 0xC00 with clang 21 (3082 bytes); hook2 (677) still ends
  * before REG_BLOB_MAX. */

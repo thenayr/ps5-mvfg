@@ -31,7 +31,25 @@ struct fg_push
     uint32_t half_, hud_mask, stale; /* stale: bit 0 = no new motion (a menu), bit 1 = this frame starts a camera cut */
     uint32_t rw, rh, dw, dh;
     float sx, sy, near_z;
+    uint32_t stab; /* PASS 1, VR: FG_STAB_* */
+    float q_ab[4], q_prev[4]; /* hud_mask bit 2 (VR step 3): the head's turn B -> A and A -> A's previous frame */
+    float tan_[2];            /* the image's half-width and half-height tangents */
 };
+/* VR's stereo depth (mvfg.comp PASS 1): the game jitters its raster for its TAA, the depth's edges with it; each block
+ * steadies B's depth against the last block's (TAA-style, a depth step's texels kept on one side with hysteresis): its
+ * history into one of two images, the depth vr.inc's eye pairs read into g_fg_stab_z */
+#define FG_STAB_ON 1u   /* write this block's */
+#define FG_STAB_HIST 2u /* the last block's is the frame before's, at this size, with no camera cut between */
+#define FG_STAB_CUR1 4u /* this block's history is g_fg_stab[1] (the last block's [0]); bits 8..15: this frame's share x 255 */
+/* VR step 3 (vr.inc vr_block_head, each block before mvfg_record): the head's turn between the block's real frames,
+ * which the generator takes out of the motion so its frames keep frame B's head orientation (mvfg.comp head_map).
+ * applied: this block's round did (its frames' render pose is B's). */
+struct fg_head
+{
+    bool on, applied;
+    float q_ab[4], q_prev[4];
+};
+static fg_head g_fg_head = {};
 /* the fixed HUD rectangles (minimap, compass) shown from the nearer real frame while the shader sees that overlay up;
  * /data/gta6-fg-nohudmask turns it off */
 static volatile bool g_fg_hud_mask = true;
@@ -94,6 +112,12 @@ static VkDescriptorSet g_fg_set_snap, g_fg_set_prep, g_fg_set_scatter, g_fg_set_
 static VkDescriptorSet g_fg_set_down[2][FG_LEVELS], g_fg_set_up[2][FG_LEVELS];
 static VkDescriptorSet g_fg_set_resolve[3][2][2]; /* [frame count % 3][generation][output set] */
 static VkImageView g_fg_dil = VK_NULL_HANDLE;
+static VkImageView g_fg_stab[2] = {}, g_fg_stab_z = VK_NULL_HANDLE; /* the history (by block, in turn); the eye pairs' depth */
+static bool g_fg_stab_on = false;      /* this block: the VR path's eye pairs read it (loop_label_inline) */
+static float g_fg_stab_new = 0.25f;    /* this frame's share (the VR path's /data/gta6-fg-vr-steady) */
+static uint64_t g_fg_stab_seq = ~0ull; /* the last block that wrote one; its image and render size */
+static uint32_t g_fg_stab_cur = 0, g_fg_stab_rw = 0, g_fg_stab_rh = 0;
+static uint64_t g_fg_stab_blocks = 0, g_fg_stab_fresh = 0; /* steadied; of them, with no history */
 static VkImageView g_fg_lvl[2][FG_LEVELS + 1] = {};
 static uint32_t g_fg_lvl_w[FG_LEVELS + 1], g_fg_lvl_h[FG_LEVELS + 1];
 static VkBuffer g_fg_snap = VK_NULL_HANDLE, g_fg_keys = VK_NULL_HANDLE, g_fg_tags = VK_NULL_HANDLE;
@@ -104,11 +128,12 @@ static uint64_t g_fg_block_count = 0;
 static uint32_t g_fg_block_rw = FG_RW, g_fg_block_rh = FG_RH;
 static float g_fg_block_near = 0.05f, g_fg_block_vfov = 0.0f;
 
-static VkImageView fg_image(VkDevice device, VmaAllocator allocator, uint32_t w, uint32_t h)
+static VkImageView fg_image(VkDevice device, VmaAllocator allocator, uint32_t w, uint32_t h,
+                            VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT)
 {
     VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    ici.format = format;
     ici.extent = {w, h, 1};
     ici.mipLevels = 1;
     ici.arrayLayers = 1;
@@ -237,10 +262,10 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     }
     const VkDescriptorType SI = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                            ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    const VkDescriptorType t0[] = {SI, SI, SB, SB}, t1[] = {SB, ST, SB, ST, ST}, t2[] = {ST, SB}, t3[] = {ST, SB, ST, ST},
+    const VkDescriptorType t0[] = {SI, SI, SB, SB}, t1[] = {SB, ST, SB, ST, ST, ST, ST, ST}, t2[] = {ST, SB}, t3[] = {ST, SB, ST, ST},
                            t4[] = {ST, ST}, t6[] = {CS, CS, ST, SB, SB, SB, ST};
     const uint64_t c0 = tsc();
-    const bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 5) && fg_pass(device, 2, t2, 2) &&
+    const bool ok = fg_pass(device, 0, t0, 4) && fg_pass(device, 1, t1, 8) && fg_pass(device, 2, t2, 2) &&
                     fg_pass(device, 3, t3, 4) && fg_pass(device, 4, t4, 2) && fg_pass(device, 5, t4, 2) &&
                     fg_pass(device, 6, t6, 7) && fg_pass(device, 7, t6, 7);
     flog(L, "mvfg: 8 pipelines -> %s (%llu ms)\n", ok ? "ok" : "FAILED", (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
@@ -254,7 +279,10 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     g_fg_keys = fg_buffer(allocator, rn * 4u * 2u, false, nullptr);
     g_fg_tags = fg_buffer(allocator, 64, true, &tags_mapped);
     g_fg_dil = fg_image(device, allocator, FG_RW, FG_RH);
-    bool res = g_fg_snap && g_fg_keys && g_fg_tags && tags_mapped && g_fg_dil;
+    for (int h = 0; h < 2; h++)
+        g_fg_stab[h] = fg_image(device, allocator, FG_RW, FG_RH, VK_FORMAT_R32_SFLOAT);
+    g_fg_stab_z = fg_image(device, allocator, FG_RW, FG_RH, VK_FORMAT_R32_SFLOAT);
+    bool res = g_fg_snap && g_fg_keys && g_fg_tags && tags_mapped && g_fg_dil && g_fg_stab[0] && g_fg_stab[1] && g_fg_stab_z;
     for (int l = 0; l <= FG_LEVELS; l++)
     {
         g_fg_lvl_w[l] = l == 0 ? FG_RW : (g_fg_lvl_w[l - 1] + 1) / 2;
@@ -278,7 +306,7 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     sci.maxLod = 0.0f;
     res = res && vkCreateSampler(device, &sci, nullptr, &g_fg_sampler) == VK_SUCCESS;
     flog(L, "mvfg: buffers + images (~%zu MB) + sampler -> %s\n",
-         (rn * 8u * 3u + rn * 8u + rn * 8u * 3u + rn * 8u) >> 20, res ? "ok" : "FAILED");
+         (rn * 8u * 3u + rn * 8u + rn * 8u * 3u + rn * 8u + rn * 4u * 3u) >> 20, res ? "ok" : "FAILED");
     if (!res)
         return;
 
@@ -320,6 +348,9 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     w.buffer(g_fg_keys, keys_bytes);
     w.image(ST, g_fg_lvl[0][0]);
     w.image(ST, g_fg_lvl[1][0]);
+    w.image(ST, g_fg_stab[0]);
+    w.image(ST, g_fg_stab[1]);
+    w.image(ST, g_fg_stab_z);
     w.commit(device);
     g_fg_set_scatter = alloc_set(2);
     w.begin(g_fg_set_scatter);
@@ -524,6 +555,7 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         static uint32_t s_rw, s_rh, s_near, s_logs;
         uint32_t nbits;
         memcpy(&nbits, &near_z, sizeof(nbits));
+        nbits &= ~7u; /* VR step 3 tags each frame in the lowest 3 bits (vr.inc vr_cam_hook) */
         if ((rw != s_rw || rh != s_rh || nbits != s_near) && s_logs < 40)
         {
             s_logs++;
@@ -559,6 +591,15 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         memcpy(&vfov, &vb, sizeof(vfov));
         g_fg_block_vfov = vfov > 0.1f && vfov < 3.0f ? vfov : 0.0f;
     }
+    g_fg_head.applied = g_fg_head.on && g_fg_block_vfov > 0.0f;
+    if (g_fg_head.applied)
+    {
+        pc.hud_mask |= 4u;
+        memcpy(pc.q_ab, g_fg_head.q_ab, sizeof(pc.q_ab));
+        memcpy(pc.q_prev, g_fg_head.q_prev, sizeof(pc.q_prev));
+        pc.tan_[1] = tanf(0.5f * g_fg_block_vfov);
+        pc.tan_[0] = pc.tan_[1] * (float)rw / (float)rh;
+    }
     /* did the game run its upscaler (new motion) since the last block? */
     const uint64_t calls = g_mv_calls;
     const uint64_t new_calls = calls - g_fg_calls_seen;
@@ -578,6 +619,18 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     g_fg_blocks++;
     if (!can)
         return false;
+    if (g_fg_stab_on)
+    {
+        const bool hist = g_fg_stab_seq == seq - 1 && g_fg_stab_rw == rw && g_fg_stab_rh == rh && !cut;
+        g_fg_stab_cur ^= 1u;
+        pc.stab = FG_STAB_ON | (hist ? FG_STAB_HIST : 0u) | (g_fg_stab_cur ? FG_STAB_CUR1 : 0u) |
+                  ((uint32_t)(g_fg_stab_new * 255.0f + 0.5f) << 8); /* bits 8..15: this frame's share x 255 */
+        g_fg_stab_seq = seq;
+        g_fg_stab_rw = rw;
+        g_fg_stab_rh = rh;
+        g_fg_stab_blocks++;
+        g_fg_stab_fresh += !hist;
+    }
     fg_dispatch(cmd, 1, g_fg_set_prep, pc, rw, rh);
     fg_dispatch(cmd, 2, g_fg_set_scatter, pc, rw, rh);
     fg_dispatch(cmd, 3, g_fg_set_scatter2, pc, rw, rh);
@@ -629,6 +682,7 @@ static bool mvfg_record_extra(VkCommandBuffer cmd, uint64_t seq, uint32_t target
     if (g_fg_round.seq != seq)
         return false;
     fg_push pc = g_fg_round.pc;
+    pc.stab = 0u; /* the block's steadied depth is written: this round's prep leaves it */
     const uint32_t *lw = g_fg_round.lw, *lh = g_fg_round.lh;
     pc.ntimes = 1;
     pc.t0 = t;

@@ -45,6 +45,9 @@ layout(push_constant) uniform PC
     float out_l, in_l, out_r, in_r, top, bottom; // the headset's tangents per eye: temple, nose, up, down
     float rot[9]; // the head's frame to the window's, rows (x right, y up, -z ahead)
     float sharp;  // contrast-adaptive sharpening, 0 = off .. 1
+    float white;  // HDR output: the nits shown as the headset's white
+    uint stab;    // bit 0: B's depth steadied over frames (mvfg.comp PASS 1) is in stabz
+    float tg;     // this pair's content time (1 = the real frame)
 } pc;
 
 layout(set = 0, binding = 0) uniform sampler2D src;                 // the frame, 3840x2176 tiled
@@ -52,19 +55,36 @@ layout(set = 0, binding = 1, rgba16f) uniform readonly image2D dep; // .z = reve
 layout(std430, set = 0, binding = 2) writeonly buffer Eye { uint w[]; } eye;
 layout(std430, set = 0, binding = 3) readonly buffer Tags { uint tag[4]; } tags;
 layout(std430, set = 0, binding = 4) buffer Land { uint v[]; } land; // phase 0's marks: 2 x EYE_W x TEX_H, float bits
+layout(set = 0, binding = 5, r32f) uniform readonly image2D stabz;
 
 const uint HUD_MAP = 1u, HUD_COMPASS = 2u;
 bool on_minimap(vec2 q) { return distance(q, clamp(q, vec2(94.0, 1797.0), vec2(638.0, 2075.0))) <= 32.5; }
 bool on_compass(vec2 q) { return q.x >= 1320.0 && q.x < 2520.0 && q.y >= 30.0 && q.y < 170.0; }
 
+// the reversed-Z depth at render texel r (0: none). Steadied (pc.stab): the real frame's is B's steadied depth there;
+// a generated frame's is that of B's texel the scatter moved here ((1 - t) x its motion, which dep.xy holds), so all
+// three frames of a block keep the same steadied edges
+float depth_at(ivec2 r)
+{
+    const vec4 v = imageLoad(dep, r);
+    if (v.w < 0.5 || v.z <= 0.0)
+        return 0.0;
+    if ((pc.stab & 1u) == 0u)
+        return v.z;
+    const ivec2 b = pc.tg >= 1.0 ? r
+                                 : clamp(ivec2(floor(vec2(r) + 0.5 - (1.0 - pc.tg) * v.xy)), ivec2(0),
+                                         ivec2(int(pc.rw) - 1, int(pc.rh) - 1));
+    return imageLoad(stabz, b).x;
+}
+
 // disparity in eye pixels of the frame at 4K position q
 float disparity(vec2 q)
 {
     const ivec2 r = clamp(ivec2(q / vec2(pc.sx, pc.sy)), ivec2(0), ivec2(int(pc.rw) - 1, int(pc.rh) - 1));
-    const vec4 v = imageLoad(dep, r);
-    if (v.w < 0.5 || v.z <= 0.0)
+    const float z = depth_at(r);
+    if (z <= 0.0)
         return 0.0;
-    return min(pc.k * v.z / pc.near_z, pc.cap); // k / z, z = near / d
+    return min(pc.k * z / pc.near_z, pc.cap); // k / z, z = near / d
 }
 // HDR output: the frame image holds the game's packed 2:10:10:10 words in its R8G8B8A8 bytes (mvfg.inc), which a
 // sampler would read as rainbow colours. The bytes go back into the word and its three 10-bit channels come out.
@@ -93,6 +113,22 @@ vec4 frame_at(vec2 q)
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
+// HDR output: the frame holds BT.2020 colours in PQ (SMPTE ST 2084) code values, the headset's layer is SDR (the SDR
+// output's bytes show right as they are). Passed through, PQ read as SDR gamma: grey blacks, flat contrast and pale
+// colours ("washed out", console 2026-12-01). So: PQ to nits, pc.white nits = white, BT.2020 to BT.709, the
+// highlights rolled off above 0.75 (the brightest channel, hue kept), then the sRGB curve.
+vec3 hdr_to_sdr(vec3 e)
+{
+    const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    const vec3 p = pow(clamp(e, 0.0, 1.0), vec3(1.0 / m2));
+    vec3 l = 10000.0 / pc.white * pow(max(p - c1, 0.0) / (c2 - c3 * p), vec3(1.0 / m1));
+    l = max(mat3(1.6605, -0.1246, -0.0182, -0.5876, 1.1329, -0.1006, -0.0728, -0.0083, 1.1187) * l, 0.0);
+    const float m = max(l.r, max(l.g, l.b));
+    if (m > 0.75)
+        l *= (0.75 + 0.25 * (m - 0.75) / (0.25 + (m - 0.75))) / m;
+    return mix(12.92 * l, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), l));
+}
+
 // the window cell of eye e (window eye px x 4K row) in the marks
 uint land_index(int e, int col, int row) { return uint(row) * 2u * EYE_W + uint(e) * EYE_W + uint(col); }
 
@@ -103,10 +139,10 @@ void splat()
     const ivec2 r = ivec2(gl_GlobalInvocationID.xy);
     if (r.x >= int(pc.rw) || r.y >= int(pc.rh))
         return;
-    const vec4 v = imageLoad(dep, r);
-    if (v.w < 0.5 || v.z <= 0.0)
+    const float z = depth_at(r);
+    if (z <= 0.0)
         return;
-    const float d = min(pc.k * v.z / pc.near_z, pc.cap);
+    const float d = min(pc.k * z / pc.near_z, pc.cap);
     if (d < 1.0)
         return; // lands within its own footprint
     const uint bits = floatBitsToUint(d); // non-negative floats order as their bits
@@ -176,6 +212,7 @@ void main()
     const bool hud_box = fresh && (((hud & HUD_MAP) != 0u && on_minimap(q0)) || ((hud & HUD_COMPASS) != 0u && on_compass(q0)));
     float mm = ex;     // where the eye pixel looks into the frame (eye px)
     float shown = 0.0; // the disparity of the surface shown there
+    float hole = 0.0, hole_cut = 0.0; // a hole: the direction into the farther surface (eye px), the edge's disparity
     if (!hud_box)
     {
         // 1. fixed-point steps: m = e + s * d(m) / 2 until two steps in a row agree (none where there is no depth:
@@ -196,13 +233,32 @@ void main()
                 shown = dm;
             else
             {
-                // 2. two surfaces: the nearer one has no pixel landing here; the farther one's pixel, if it does
-                const float far_d = min(dm, pdm);
+                // 2. an edge between two surfaces: the farther one's own pixel if it lands here; else a hole the nearer
+                //    surface uncovered (no pixel of the frame belongs here), and the farther surface's pixel nearest
+                //    the edge stretches over it - found by halving the span between the two last steps, which sit
+                //    either side of the edge. The farther step itself (console 2026-12-02 capture: a strip of background
+                //    copied from the nearer surface's disparity away) showed as a "transparent clone" beside every
+                //    near object, left of it in the left eye and right of it in the right.
+                const float far_d = min(dm, pdm), cut = 0.5 * (far_d + max(dm, pdm));
                 const float pf = ex + s * 0.5 * far_d;
-                mm = (dm < pdm) ? mm : pm; // else: its nearest pixel stretches over the hole
                 shown = far_d;
                 if (abs(disparity(vec2(pf * 2.0, y)) - far_d) <= 0.5)
                     mm = pf;
+                else
+                {
+                    float a = dm < pdm ? mm : pm, b = dm < pdm ? pm : mm; // the farther surface's side, the nearer's
+                    for (int i = 0; i < 6; ++i)
+                    {
+                        const float c = 0.5 * (a + b);
+                        if (disparity(vec2(c * 2.0, y)) > cut)
+                            b = c;
+                        else
+                            a = c;
+                    }
+                    mm = a;
+                    hole = a > b ? 1.0 : -1.0;
+                    hole_cut = cut;
+                }
             }
         }
         // 3. a nearer surface landing here from the side the picture moves away from: phase 0 marked it
@@ -210,7 +266,10 @@ void main()
         {
             const float pl = ex + s * 0.5 * landed; // where its pixel is, within the pixel it marked
             if (abs(disparity(vec2(pl * 2.0, y)) - landed) <= 2.0)
+            {
                 mm = pl;
+                hole = 0.0;
+            }
         }
     }
     if (mm < 0.0 || mm >= float(EYE_W))
@@ -219,21 +278,51 @@ void main()
         return;
     }
     const vec2 q = vec2(mm * 2.0, y);
-    vec4 c = frame_at(q);
-    if (pc.sharp > 0.0)
+    vec4 c;
+    if (hole != 0.0)
     {
-        // AMD's contrast-adaptive sharpening (FidelityFX CAS, its light form): the neighbours one eye pixel away in
-        // the frame (frame px per eye px near the middle of the view), weighted by the room the local contrast leaves
-        const float th2 = pc.tw * 0.5625;
-        const vec2 step = max(vec2(1.0), vec2(float(FRAME_W) / (2.0 * pc.tw) / (float(EYE_W) / (left_t + right_t)),
-                                              (pc.top + pc.bottom) / (2.0 * th2)));
-        const vec3 n = frame_at(q - vec2(0.0, step.y)).rgb, so = frame_at(q + vec2(0.0, step.y)).rgb;
-        const vec3 we = frame_at(q - vec2(step.x, 0.0)).rgb, ea = frame_at(q + vec2(step.x, 0.0)).rgb;
-        const vec3 mn = min(c.rgb, min(min(n, so), min(we, ea)));
-        const vec3 mx = max(c.rgb, max(max(n, so), max(we, ea)));
-        const vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0));
-        const vec3 wgt = amp * (-1.0 / mix(8.0, 5.0, clamp(pc.sharp, 0.0, 1.0)));
-        c.rgb = clamp((c.rgb + (n + so + we + ea) * wgt) / (1.0 + 4.0 * wgt), 0.0, 1.0);
+        // a hole: the farther surface beside the edge, averaged over a patch of it (columns 2 .. 14 eye px into it,
+        // rows +-12), so the stretch reads as an out-of-focus band rather than one streak per row (console
+        // 2026-12-02: "distracting"). The game jitters its projection for its anti-aliasing (P20/P21 +-0.5 render px
+        // a frame, the depth's edges with it, not the colour's): a narrow patch tied to the edge took other columns
+        // each frame and the band "jiggled"; the wide one moves ~1/14 of that. Samples on the nearer surface are
+        // left out; no sharpening.
+        const float cols[4] = float[4](2.0, 5.0, 9.0, 14.0), rows[4] = float[4](-12.0, -4.0, 4.0, 12.0);
+        vec4 sum = vec4(0.0);
+        float n = 0.0;
+        for (int j = 0; j < 4; ++j)
+            for (int i = 0; i < 4; ++i)
+            {
+                const vec2 qs = vec2((mm + hole * cols[i]) * 2.0, y + rows[j]);
+                if (disparity(qs) <= hole_cut)
+                {
+                    sum += frame_at(qs);
+                    n += 1.0;
+                }
+            }
+        c = n > 0.0 ? sum / n : frame_at(q);
     }
+    else
+    {
+        c = frame_at(q);
+        if (pc.sharp > 0.0)
+        {
+            // AMD's contrast-adaptive sharpening (FidelityFX CAS, its light form): the neighbours one eye pixel away
+            // in the frame (frame px per eye px near the middle of the view), weighted by the room the local contrast
+            // leaves
+            const float th2 = pc.tw * 0.5625;
+            const vec2 step = max(vec2(1.0), vec2(float(FRAME_W) / (2.0 * pc.tw) / (float(EYE_W) / (left_t + right_t)),
+                                                  (pc.top + pc.bottom) / (2.0 * th2)));
+            const vec3 n = frame_at(q - vec2(0.0, step.y)).rgb, so = frame_at(q + vec2(0.0, step.y)).rgb;
+            const vec3 we = frame_at(q - vec2(step.x, 0.0)).rgb, ea = frame_at(q + vec2(step.x, 0.0)).rgb;
+            const vec3 mn = min(c.rgb, min(min(n, so), min(we, ea)));
+            const vec3 mx = max(c.rgb, max(max(n, so), max(we, ea)));
+            const vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0));
+            const vec3 wgt = amp * (-1.0 / mix(8.0, 5.0, clamp(pc.sharp, 0.0, 1.0)));
+            c.rgb = clamp((c.rgb + (n + so + we + ea) * wgt) / (1.0 + 4.0 * wgt), 0.0, 1.0);
+        }
+    }
+    if ((pc.flags & 1u) != 0u)
+        c.rgb = hdr_to_sdr(c.rgb);
     eye.w[pc.slot * SLOT_WORDS + word] = packUnorm4x8(c);
 }

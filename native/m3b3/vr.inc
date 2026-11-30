@@ -21,10 +21,15 @@
  *
  * Live switches: /data/gta6-fg-vr (file: on; its content = the window's half-width tangent, or `auto`: the game's
  * own field of view, so everything shows at its true size), /data/gta6-fg-vr-ipd (the eye baseline in mm, default
- * 63; 0 = flat), /data/gta6-fg-vr-sharp (sharpening, 0 .. 1, default 0.6). Read when the output starts (toggle the
- * VR flag to apply): /data/gta6-fg-vr-hz (120, else 90 Hz), /data/gta6-fg-vr-fps (the game's frame rate while the
- * headset shows it, default the refresh / 3), /data/gta6-fg-vr-swaprb (red/blue swapped in the eye descriptors).
- * Log: /data/gta6-vr.txt. */
+ * 63; 0 = flat), /data/gta6-fg-vr-cap (the largest disparity in eye px, default 96: lower flattens what is nearer
+ * than ~1 m and narrows the smeared background beside it), /data/gta6-fg-vr-sharp (sharpening, 0 .. 1, default
+ * 0.6), /data/gta6-fg-vr-head (file: the game camera follows the head, step 3; the facing when it appears is
+ * straight ahead), /data/gta6-fg-vr-steady (the stereo depth steadied over frames: this frame's share, default 0.25;
+ * 1 = each frame's own), /data/gta6-fg-vr-grab (file: a crop of each eye of the next frames on show, vr_grab_frame).
+ * Read when the output starts
+ * (toggle the VR flag to apply): /data/gta6-fg-vr-hz (120, else 90 Hz), /data/gta6-fg-vr-fps (the game's frame rate
+ * while the headset shows it, default the refresh / 3), /data/gta6-fg-vr-swaprb (red/blue swapped in the eye
+ * descriptors). Log: /data/gta6-vr.txt. */
 
 #include <math.h>
 #include <stdlib.h>
@@ -40,7 +45,13 @@ extern "C" int32_t sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, 
 #define VR_IPD_DEFAULT 63.0f
 #define VR_SHARP_FLAG "/data/gta6-fg-vr-sharp" /* contrast-adaptive sharpening of the eye pairs, 0 .. 1, live */
 #define VR_SHARP_DEFAULT 0.6f
-#define VR_DISPARITY_CAP 96.0f /* eye px (~4.6 degrees at 95 wide): nearer than ~0.6 m reads as 0.6 m */
+#define VR_WHITE_FLAG "/data/gta6-fg-vr-white" /* HDR output: the nits shown as the headset's white, live */
+#define VR_WHITE_DEFAULT 200.0f
+#define VR_CAP_FLAG "/data/gta6-fg-vr-cap" /* the largest disparity, eye px, live */
+#define VR_CAP_DEFAULT 96.0f /* ~4.6 degrees at 95 wide: nearer than ~0.6 m reads as 0.6 m */
+#define VR_STEADY_FLAG "/data/gta6-fg-vr-steady" /* this frame's share of the steadied stereo depth, live */
+#define VR_STEADY_DEFAULT 0.25f
+#define VR_GRAB_FLAG "/data/gta6-fg-vr-grab"
 #define VR_SETTLE_US UINT64_C(2000000) /* least time from EnableVrMode to the first flip: the link retrains ~1 s */
 #define VR_LOG "/data/gta6-vr.txt"
 #define VR_TAN_DEFAULT 1.1f /* 95 degrees wide; not yet compared in real VR mode */
@@ -48,6 +59,12 @@ extern "C" int32_t sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, 
 #define VR_MODE_120HZ UINT64_C(0x2000f)
 #define VR_HZ_FLAG "/data/gta6-fg-vr-hz" /* the headset's refresh: 120, else 90; read when the output starts */
 #define VR_FPS_FLAG "/data/gta6-fg-vr-fps" /* the game's frame rate in VR mode (default refresh / 3); read then too */
+#define VR_HEAD_FLAG "/data/gta6-fg-vr-head" /* step 3: the game camera follows the head (vr_cam_hook), live */
+#define VR_HEAD_LAG_FLAG "/data/gta6-fg-vr-head-lag" /* step 3: submit the pose this many camera calls before the tag's, live */
+#define VR_HEAD_RAW_FLAG "/data/gta6-fg-vr-head-raw" /* step 3: generated frames interpolate the head's turn too, live */
+#define VR_HEAD_DIRECT_FLAG "/data/gta6-fg-vr-head-direct" /* step 3: GTA's camera thread asks the tracker itself, live */
+#define VR_TIMING_FLAG "/data/gta6-fg-vr-timing" /* exists: a `timing:` line a second (vr_timing_log), live */
+#define VR_PHASE_FLAG "/data/gta6-fg-vr-phase" /* us after the VR port's vblank each frame begins, live */
 #define VR_QUEUE_FULL ((int32_t)0x8a72001a)
 #define VR_NO_DEVICE ((int32_t)0x8a720007) /* sceHmd2Open: the device fds are -1 (Hmd2 loaded before the headset) */
 #define VO_BUSY ((int32_t)0x80290009)
@@ -63,6 +80,13 @@ extern "C" int32_t sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, 
 extern "C" int32_t sceSysmoduleLoadModule(uint16_t id);
 extern "C" int32_t sceUserServiceGetForegroundUser(int32_t *user);
 extern "C" uint64_t sceKernelGetProcessTime(void);
+extern "C" int scePthreadSetprio(pthread_t thread, int prio);
+extern "C" int scePthreadGetprio(pthread_t thread, int *prio);
+static float vr_read_number(const char *path, float dflt, float lo, float hi); /* below */
+/* the tracker's two threads and the VR thread (256 the highest .. 767), read at init. 700 (HLA's) left the tracker
+ * behind GTA's threads on its cores, and Hmd2's reprojection (256) waits for its pose each refresh */
+#define VR_PRIO_FLAG "/data/gta6-fg-vr-prio"
+#define VR_PRIO_DEFAULT 256
 extern "C" int32_t sceVideoOutOpen(int32_t user, int32_t bus, int32_t index, const void *param);
 extern "C" int32_t sceVideoOutClose(int32_t handle);
 extern "C" void sceVideoOutSetBufferAttribute2(void *attr, uint64_t pixel_format, uint32_t tiling, uint32_t width,
@@ -158,14 +182,40 @@ static volatile uint32_t g_vr_hz = 90u;    /* the headset's refresh (VR_HZ_FLAG)
  * vblanks a second at 33 .. 38 fps against 90 at the 40 fps cap (console 2026-12-01), every miss a hitch head
  * movement showed. Refresh / 3 leaves it headroom and gives each game frame exactly 3 refreshes (vr_plan_block). */
 static volatile uint64_t g_vr_game_period = 0;
+#define VR_GAME_PHASE_FLAG "/data/gta6-fg-vr-game-phase" /* us after a VR vblank the game's frames are due, live */
+#define VR_GAME_PHASE_US 5000u
+/* the VR port's last vblank in tsc and its period (vr_thread, each refresh), and where on that grid the game's frames
+ * are due (vr_game_due) */
+static volatile uint64_t g_vr_vb_tsc = 0, g_vr_vb_period_tsc = 0;
+static volatile uint32_t g_vr_game_phase_us = VR_GAME_PHASE_US;
+
+/* the flip hook's due time for the game's frame after the one flipped at `last` (tsc): the period on, rounded to the
+ * nearest point of the VR port's vblank grid moved by g_vr_game_phase_us. On the CPU's clock alone (last + period)
+ * the game's frames drifted against the headset's refreshes by about a refresh in 10 s (console 2026-12-02: a queue
+ * trim every ~10 s, and late VR flips in bursts every ~9 s at any submit phase, the generator's GPU work meeting
+ * Hmd2's reprojection; the judder came and went with them). */
+static uint64_t vr_game_due(uint64_t last)
+{
+    const uint64_t want = last + g_vr_game_period, vb = g_vr_vb_tsc, p = g_vr_vb_period_tsc;
+    if (!g_vr_output || !vb || !p)
+        return want;
+    const uint64_t g0 = vb + NS_TO_TSC((uint64_t)g_vr_game_phase_us * 1000ull);
+    const int64_t d = (int64_t)(want - g0), ip = (int64_t)p;
+    const int64_t n = d >= 0 ? (d + ip / 2) / ip : -((-d + ip / 2) / ip);
+    return g0 + (uint64_t)(n * ip);
+}
 static int32_t g_vr_vh = -1;
 /* the VR buffer to show: 0..3 our TV buffers (one frame in both eyes), VR_EYE_BASE.. the eye pairs (step 2) */
 static volatile int32_t g_vr_latest = -1;
 static volatile float g_vr_tan = VR_TAN_DEFAULT;
 static volatile bool g_vr_tan_auto = false; /* the flag says `auto`: g_vr_tan follows the game's field of view */
+static volatile float g_vr_tan_scale = 1.0f; /* `auto <scale>`: the window's size against the game's field of view */
 static float g_vr_fov[4] = {1.842f, 0.947f, 1.329f, 1.329f}; /* the headset's tangents: temple, nose, up, down */
 static volatile float g_vr_ipd_mm = VR_IPD_DEFAULT; /* the eye baseline; 0 = flat (both eyes the TV's frame) */
 static volatile float g_vr_sharp = VR_SHARP_DEFAULT;
+static volatile float g_vr_white = VR_WHITE_DEFAULT;
+static volatile float g_vr_cap = VR_CAP_DEFAULT;
+static volatile float g_vr_steady = VR_STEADY_DEFAULT; /* VR_STEADY_FLAG (mvfg.comp PASS 1); 1 = off */
 static uint64_t g_vr_frames = 0, g_vr_ok = 0, g_vr_begin_fails = 0, g_vr_queue_full = 0, g_vr_submit_fails = 0;
 static uint64_t g_vr_no_frame = 0, g_vr_device_restarts = 0, g_vr_starts = 0, g_vr_stereo_frames = 0;
 static int32_t g_vr_last_begin_rc = 0, g_vr_last_submit_rc = 0, g_vr_last_param_rc = 0;
@@ -195,6 +245,9 @@ struct vr_stereo_push
     float fov[6];  // the headset's tangents: left temple, left nose, right temple, right nose, up, down
     float rot[9];  // the head's frame to the window's, rows
     float sharp;   // contrast-adaptive sharpening, 0 = off .. 1
+    float white;   // HDR output: the nits shown as white (vrstereo.comp hdr_to_sdr)
+    uint32_t stab; // bit 0: the block's steadied depth (mvfg.inc g_fg_stab_z) is read
+    float tg;      // the pair's content time (1 = the real frame)
 };
 static VkPipeline g_vr_st_pipe = VK_NULL_HANDLE;
 static VkPipelineLayout g_vr_st_layout = VK_NULL_HANDLE;
@@ -217,7 +270,10 @@ struct vr_pose
     float pos[3];  /* metres, the tracker's space */
     float quat[4]; /* xyzw */
 };
-static vr_pose g_vr_block_pose[8]; /* the head pose each block's pairs were drawn from (vr_record_begin), by seq */
+/* each eye pair's render pose, by frame number (vr_record_pair): the head pose its picture was drawn from */
+static vr_pose g_vr_frame_pose[8];
+static vr_pose g_vr_pose_prev, g_vr_pose_cur; /* the last block's and this one's: generated frames lie between */
+static uint64_t g_vr_pose_seq = ~0ull;        /* the frame g_vr_pose_cur is (step 3, vr_block_head) */
 #define VR_RENDER_AHEAD_US 25000u  /* from a block's recording to its pairs' display, about */
 #define VR_BEGIN_PHASE_US 1000u    /* the VR thread begins each frame this long after a vblank of the headset */
 
@@ -272,6 +328,48 @@ static bool vr_head_pose(uint64_t time_us, vr_pose *out)
     return true;
 }
 
+/* step 3: the head pose for GTA's camera function, asked of the tracker by the VR thread once a refresh, after its
+ * flip (vr_head_publish), and read lock-free by the hook (vr_head_published). Asked from GTA's thread itself, at
+ * moments the headset's refreshes do not set, late VR flips rose from 0 .. 12 to 7 .. 29 a second (console
+ * 2026-12-02, 1080p, head tracking off then on). The hook draws with the pose it reads and that is the render pose,
+ * so which moment it was predicted for does not matter. */
+static vr_pose g_vr_pub_pose;
+static uint32_t g_vr_pub_seq = 0;                /* even: stable, odd: being written, 0: none yet */
+static volatile bool g_vr_head_direct = false;   /* VR_HEAD_DIRECT_FLAG: the hook asks the tracker (the old way) */
+static volatile uint32_t g_vr_cam_pose_us_max = 0; /* the hook's longest pose read since the last timing line */
+
+static void vr_head_publish(void)
+{
+    vr_pose p;
+    if (!vr_head_pose(sceKernelGetProcessTime() + VR_RENDER_AHEAD_US, &p))
+        return;
+    const uint32_t s = g_vr_pub_seq;
+    __atomic_store_n(&g_vr_pub_seq, s + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    g_vr_pub_pose = p;
+    __atomic_store_n(&g_vr_pub_seq, s + 2u, __ATOMIC_RELEASE);
+}
+
+static bool vr_head_published(vr_pose *out)
+{
+    for (int i = 0; i < 8; i++)
+    {
+        const uint32_t s = __atomic_load_n(&g_vr_pub_seq, __ATOMIC_ACQUIRE);
+        if (s == 0u)
+            return false;
+        if (s & 1u)
+            continue;
+        const vr_pose p = g_vr_pub_pose;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_vr_pub_seq, __ATOMIC_RELAXED) == s)
+        {
+            *out = p;
+            return true;
+        }
+    }
+    return false;
+}
+
 /* the window turns after the head's facing (-Z turned by q) once it leaves the zone */
 static void vr_window_follow(const float q[4], float tw)
 {
@@ -300,6 +398,36 @@ static void vr_quat_matrix(const float q[4], float m[9]) /* rows */
     m[0] = 1.0f - 2.0f * (y * y + z * z), m[1] = 2.0f * (x * y - w * z), m[2] = 2.0f * (x * z + w * y);
     m[3] = 2.0f * (x * y + w * z), m[4] = 1.0f - 2.0f * (x * x + z * z), m[5] = 2.0f * (y * z - w * x);
     m[6] = 2.0f * (x * z - w * y), m[7] = 2.0f * (y * z + w * x), m[8] = 1.0f - 2.0f * (x * x + y * y);
+}
+
+static void vr_quat_mul(const float a[4], const float b[4], float o[4]) /* o = a b, xyzw */
+{
+    o[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    o[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    o[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    o[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+}
+
+/* the pose a fraction t from a to b (t = 1: b); a pose with no rotation yet (all zero) gives b */
+static vr_pose vr_pose_lerp(const vr_pose &a, const vr_pose &b, float t)
+{
+    const float d = a.quat[0] * b.quat[0] + a.quat[1] * b.quat[1] + a.quat[2] * b.quat[2] + a.quat[3] * b.quat[3];
+    const float sa = (1.0f - t) * (d < 0.0f ? -1.0f : 1.0f);
+    vr_pose p;
+    float len = 0.0f;
+    for (int i = 0; i < 4; i++)
+    {
+        p.quat[i] = sa * a.quat[i] + t * b.quat[i];
+        len += p.quat[i] * p.quat[i];
+    }
+    if (t >= 1.0f || len < 1e-6f)
+        return b;
+    const float inv = 1.0f / sqrtf(len);
+    for (int i = 0; i < 4; i++)
+        p.quat[i] *= inv;
+    for (int i = 0; i < 3; i++)
+        p.pos[i] = (1.0f - t) * a.pos[i] + t * b.pos[i];
+    return p;
 }
 
 /* the present thread, after VideoOut took a frame for the TV: the TV buffer that holds it (the headset shows it while
@@ -364,10 +492,9 @@ static bool vr_dequeue(vr_qe *out)
     }
 }
 
-/* the present thread, once block seq has run: its frames first .. first + n - 1, in order, behind the cushion */
-static void vr_enqueue_block(uint64_t seq, uint64_t first, uint32_t n)
+/* the present thread, once a block has run: its frames first .. first + n - 1, in order, behind the cushion */
+static void vr_enqueue_block(uint64_t first, uint32_t n)
 {
-    const vr_pose pose = g_vr_block_pose[seq & 7u];
     if (!n)
         return;
     __atomic_store_n(&g_vr_drawn_end, first + n, __ATOMIC_RELEASE);
@@ -395,7 +522,7 @@ static void vr_enqueue_block(uint64_t seq, uint64_t first, uint32_t n)
                 g_vr_q_dropped++;
                 h++;
             }
-        g_vr_queue[t % VR_QUEUE] = vr_qe{first + i, pose};
+        g_vr_queue[t % VR_QUEUE] = vr_qe{first + i, g_vr_frame_pose[(first + i) & 7u]};
         __atomic_store_n(&g_vr_q_tail, t + 1u, __ATOMIC_RELEASE);
     }
 }
@@ -410,9 +537,9 @@ static void vr_stereo_init(VkDevice device, VmaAllocator allocator)
     }
     const VkDescriptorType CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                            SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    const VkDescriptorType types[5] = {CS, ST, SB, SB, SB};
-    VkDescriptorSetLayoutBinding b[5] = {};
-    for (uint32_t i = 0; i < 5; i++)
+    const VkDescriptorType types[6] = {CS, ST, SB, SB, SB, ST};
+    VkDescriptorSetLayoutBinding b[6] = {};
+    for (uint32_t i = 0; i < 6; i++)
     {
         b[i].binding = i;
         b[i].descriptorType = types[i];
@@ -420,7 +547,7 @@ static void vr_stereo_init(VkDevice device, VmaAllocator allocator)
         b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    lci.bindingCount = 5;
+    lci.bindingCount = 6;
     lci.pBindings = b;
     VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(vr_stereo_push)};
     VkPipelineLayoutCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -480,7 +607,7 @@ static void vr_stereo_init(VkDevice device, VmaAllocator allocator)
     VkDescriptorPool pool = VK_NULL_HANDLE;
     if (ok)
     {
-        VkDescriptorPoolSize ps[3] = {{CS, 7}, {ST, 7}, {SB, 21}};
+        VkDescriptorPoolSize ps[3] = {{CS, 7}, {ST, 21}, {SB, 21}};
         VkDescriptorPoolCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         ci.maxSets = 7;
         ci.poolSizeCount = 3;
@@ -502,6 +629,7 @@ static void vr_stereo_init(VkDevice device, VmaAllocator allocator)
         w.buffer(eye, eye_bytes);
         w.buffer(g_fg_tags, 64);
         w.buffer(g_vr_land, VR_LAND_BYTES);
+        w.image(ST, g_fg_stab_z);
         w.commit(device);
         return s;
     };
@@ -542,6 +670,243 @@ static uint64_t g_vr_plan_resets = 0, g_vr_plan_skips = 0, g_vr_plan_locked = 0,
 static inline bool vr_active(void)
 {
     return g_vr_mode_on && g_vr_output && g_vr_eye && g_vr_land && g_fg_on;
+}
+
+/* ---- step 3: the game camera follows the head (VR-DESIGN.md §6) ----
+ * native/one puts a jump into GTA's camera-to-viewport function (0xa776f0) at VR_VA_CAM_SITE, where the function's
+ * stack copy of the camera frame (rbp - 0xe80: rows right, forward, up, then the position; world Z up, console
+ * 2026-12-01) is complete and none of it used yet; its stub calls vr_cam_entry while VR_VA_CAM_SLOT holds it
+ * (reg_shared.h). vr_cam_hook turns that copy by the head's rotation since the reference facing, so only what is
+ * drawn turns: the camera system's own frame (0xd826970), which aiming and movement read, stays the game's, and
+ * nothing builds up from frame to frame. Each turned frame carries a 3-bit tag in its near plane's lowest bits (a
+ * change of 1e-7), which reaches the upscaler's inputs bit for bit (+0x40, console 2026-12-01): the block finds the
+ * pose its real frame was drawn from by it (vr_cam_lookup) and submits that as the render pose, so Hmd2 corrects
+ * only the head's motion since. */
+#define VR_CAM_TAGS 8u
+struct vr_cam_rec
+{
+    uint32_t near_bits; /* the tagged near plane; 0 while being written */
+    uint32_t seq;       /* the camera call's number (g_vr_cam_seq) */
+    vr_pose pose;       /* the head pose the frame was drawn from (the tracker's space) */
+};
+static vr_cam_rec g_vr_cam_ring[VR_CAM_TAGS];
+static uint32_t g_vr_cam_seq = 0;
+static volatile bool g_vr_head_on = false;       /* VR_HEAD_FLAG exists and the hook is in (vr_head_arm) */
+static volatile bool g_vr_head_recenter = false; /* the next frame's facing becomes straight ahead */
+static float g_vr_head_ref_yaw = 0.0f;
+static uint64_t g_vr_cam_calls = 0, g_vr_cam_found = 0, g_vr_cam_missing = 0;
+static uint64_t g_vr_cam_lag[4] = {}; /* camera calls from the tagged one to the newest at the block's flip: 0 1 2 3+ */
+static volatile uint32_t g_vr_head_lag = 0; /* VR_HEAD_LAG_FLAG */
+static volatile bool g_vr_head_raw = false; /* VR_HEAD_RAW_FLAG */
+static_assert(GAME_BASE + VR_VA_CAM_SITE + VR_CAM_SITE_LEN == 0xe784d3ull, "vr_cam_entry's return address");
+
+/* GTA's thread, in its camera function: frame = its stack copy of the camera frame */
+extern "C" __attribute__((used)) void vr_cam_hook(uint8_t *frame)
+{
+    if (!g_vr_head_on || !vr_active())
+        return;
+    g_vr_cam_calls++;
+    vr_pose head;
+    float rel[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const uint64_t p0 = tsc();
+    const bool got = g_vr_head_direct ? vr_head_pose(sceKernelGetProcessTime() + VR_RENDER_AHEAD_US, &head)
+                                      : vr_head_published(&head);
+    const uint32_t pose_us = (uint32_t)(TSC_NS(p0, tsc()) / 1000u);
+    if (pose_us > g_vr_cam_pose_us_max)
+        g_vr_cam_pose_us_max = pose_us;
+    if (got)
+    {
+        const float *q = head.quat;
+        if (g_vr_head_recenter)
+        { /* the facing (-Z turned by q) about +Y */
+            g_vr_head_ref_yaw = atan2f(2.0f * (q[0] * q[2] + q[3] * q[1]), 1.0f - 2.0f * (q[0] * q[0] + q[1] * q[1]));
+            g_vr_head_recenter = false;
+        }
+        const float h = 0.5f * g_vr_head_ref_yaw, back[4] = {0.0f, -sinf(h), 0.0f, cosf(h)};
+        vr_quat_mul(back, q, rel);
+    }
+    else
+    { /* none: the game's own view, drawn at the reference facing */
+        memset(&head, 0, sizeof(head));
+        head.quat[1] = sinf(0.5f * g_vr_head_ref_yaw);
+        head.quat[3] = cosf(0.5f * g_vr_head_ref_yaw);
+    }
+    /* the rotation in the camera's axes (x right, y forward, z up) from the tracker's (x right, y up, -z forward):
+     * H[j][i] = s(j) s(i) R[p(j)][p(i)], p = 0 2 1, s = + - +; the new axis i = sum over j of H[j][i] axis j */
+    float m[9];
+    vr_quat_matrix(rel, m);
+    static const int P[3] = {0, 2, 1};
+    static const float S[3] = {1.0f, -1.0f, 1.0f};
+    float *row = (float *)frame; /* 3 rows of x y z w; w stays */
+    float a[3][3];
+    for (int j = 0; j < 3; j++)
+        for (int c = 0; c < 3; c++)
+            a[j][c] = row[j * 4 + c];
+    for (int i = 0; i < 3; i++)
+        for (int c = 0; c < 3; c++)
+        {
+            float v = 0.0f;
+            for (int j = 0; j < 3; j++)
+                v += S[j] * S[i] * m[P[j] * 3 + P[i]] * a[j][c];
+            row[i * 4 + c] = v;
+        }
+    /* the tag (rbp - 0xe2c: the near plane) and the pose it stands for */
+    const uint32_t cseq = __atomic_add_fetch(&g_vr_cam_seq, 1u, __ATOMIC_RELAXED);
+    const uint32_t tag = cseq & (VR_CAM_TAGS - 1u);
+    uint32_t nb;
+    memcpy(&nb, frame + 0x54, sizeof(nb));
+    nb = (nb & ~(VR_CAM_TAGS - 1u)) | tag;
+    memcpy(frame + 0x54, &nb, sizeof(nb));
+    vr_cam_rec &r = g_vr_cam_ring[tag];
+    __atomic_store_n(&r.near_bits, 0u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    r.seq = cseq;
+    r.pose = head;
+    __atomic_store_n(&r.near_bits, nb, __ATOMIC_RELEASE);
+}
+
+/* the pose the frame with this (tagged) near plane was drawn from, or with back > 0 the pose of the camera call that
+ * many before its (VR_HEAD_LAG_FLAG); false when no turned frame has the tag or the ring has moved on.
+ * *cam_seq: the tagged call's number. */
+static bool vr_cam_lookup(uint32_t near_bits, uint32_t back, vr_pose *out, uint32_t *cam_seq)
+{
+    const vr_cam_rec &r = g_vr_cam_ring[near_bits & (VR_CAM_TAGS - 1u)];
+    if (__atomic_load_n(&r.near_bits, __ATOMIC_ACQUIRE) != near_bits)
+        return false;
+    const uint32_t s = r.seq;
+    vr_pose p = r.pose;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&r.near_bits, __ATOMIC_ACQUIRE) != near_bits)
+        return false;
+    *cam_seq = s;
+    if (back != 0u)
+    {
+        const uint32_t want = s - back;
+        const vr_cam_rec &b = g_vr_cam_ring[want & (VR_CAM_TAGS - 1u)];
+        const uint32_t nb = __atomic_load_n(&b.near_bits, __ATOMIC_ACQUIRE);
+        const uint32_t bs = b.seq;
+        p = b.pose;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (nb == 0u || bs != want || __atomic_load_n(&b.near_bits, __ATOMIC_ACQUIRE) != nb)
+            return false;
+    }
+    *out = p;
+    return true;
+}
+
+/* step 3, each VR block before the generator records (loop_label_inline): the pose this block's real frame (B, frame
+ * seq) was drawn from, by its near plane's tag, after the last block's (A) and A's own A, and the head's turns between
+ * them for the generator (g_fg_head): with them it takes the turn out of the motion, so its frames are drawn from B's
+ * pose and Hmd2's reprojection turns them, exactly, as it does a held frame. Interpolated like other motion, a head
+ * turn left the motion vectors' halos round everything (owner 2026-12-02: "the same artifacts as turning with the
+ * stick, more pronounced"), and they were gone with real frames only. */
+static void vr_block_head(uint64_t seq, uint32_t near_bits, uint32_t cam_latest)
+{
+    static uint32_t s_run = 0; /* blocks in a row with head poses, each the frame after the last */
+    g_fg_head.on = false;
+    if (!g_vr_head_on)
+    {
+        s_run = 0;
+        return;
+    }
+    vr_pose head;
+    uint32_t cs = 0;
+    if (vr_cam_lookup(near_bits, g_vr_head_lag, &head, &cs))
+    {
+        g_vr_cam_found++;
+        g_vr_cam_lag[cam_latest - cs < 3u ? cam_latest - cs : 3u]++;
+    }
+    else
+    { /* a frame the hook did not turn, or its record already reused: the last pose */
+        g_vr_cam_missing++;
+        head = g_vr_pose_cur;
+    }
+    if (seq != g_vr_pose_seq + 1u)
+        s_run = 0;
+    const vr_pose a = s_run ? g_vr_pose_cur : head, a2 = s_run >= 2u ? g_vr_pose_prev : a;
+    g_vr_pose_prev = a;
+    g_vr_pose_cur = head;
+    g_vr_pose_seq = seq;
+    s_run++;
+    if (s_run < 2u || g_vr_head_raw)
+        return;
+    const float ca[4] = {-a.quat[0], -a.quat[1], -a.quat[2], a.quat[3]};
+    const float ca2[4] = {-a2.quat[0], -a2.quat[1], -a2.quat[2], a2.quat[3]};
+    vr_quat_mul(ca, head.quat, g_fg_head.q_ab); /* rays seen with B's orientation -> A's */
+    vr_quat_mul(ca2, a.quat, g_fg_head.q_prev); /* A's -> A's previous frame's */
+    g_fg_head.on = true;
+}
+
+/* the stub's target, mid-way through GTA's camera function: keeps every register the call may change (the function
+ * holds values in xmm/ymm registers across this point), aligns the stack for the call, runs the replaced
+ * instruction and goes on at the site's next one (GAME_BASE + VR_VA_CAM_SITE + 7) */
+extern "C" void vr_cam_entry(void);
+__asm__(".pushsection .text.vr_cam_entry,\"ax\",@progbits\n"
+        ".p2align 4\n"
+        ".globl vr_cam_entry\n"
+        ".hidden vr_cam_entry\n"
+        ".type vr_cam_entry,@function\n"
+        "vr_cam_entry:\n"
+        "  lea -128(%rsp), %rsp\n"
+        "  push %rax\n  push %rcx\n  push %rdx\n  push %rsi\n  push %rdi\n"
+        "  push %r8\n  push %r9\n  push %r10\n  push %r11\n"
+        "  mov %rsp, %rax\n"
+        "  and $-32, %rsp\n"
+        "  sub $544, %rsp\n"
+        "  mov %rax, 512(%rsp)\n"
+        "  vmovdqa %ymm0, 0(%rsp)\n  vmovdqa %ymm1, 32(%rsp)\n  vmovdqa %ymm2, 64(%rsp)\n"
+        "  vmovdqa %ymm3, 96(%rsp)\n  vmovdqa %ymm4, 128(%rsp)\n  vmovdqa %ymm5, 160(%rsp)\n"
+        "  vmovdqa %ymm6, 192(%rsp)\n  vmovdqa %ymm7, 224(%rsp)\n  vmovdqa %ymm8, 256(%rsp)\n"
+        "  vmovdqa %ymm9, 288(%rsp)\n  vmovdqa %ymm10, 320(%rsp)\n  vmovdqa %ymm11, 352(%rsp)\n"
+        "  vmovdqa %ymm12, 384(%rsp)\n  vmovdqa %ymm13, 416(%rsp)\n  vmovdqa %ymm14, 448(%rsp)\n"
+        "  vmovdqa %ymm15, 480(%rsp)\n"
+        "  lea -0xe80(%rbp), %rdi\n"
+        "  call vr_cam_hook\n"
+        "  vmovdqa 0(%rsp), %ymm0\n  vmovdqa 32(%rsp), %ymm1\n  vmovdqa 64(%rsp), %ymm2\n"
+        "  vmovdqa 96(%rsp), %ymm3\n  vmovdqa 128(%rsp), %ymm4\n  vmovdqa 160(%rsp), %ymm5\n"
+        "  vmovdqa 192(%rsp), %ymm6\n  vmovdqa 224(%rsp), %ymm7\n  vmovdqa 256(%rsp), %ymm8\n"
+        "  vmovdqa 288(%rsp), %ymm9\n  vmovdqa 320(%rsp), %ymm10\n  vmovdqa 352(%rsp), %ymm11\n"
+        "  vmovdqa 384(%rsp), %ymm12\n  vmovdqa 416(%rsp), %ymm13\n  vmovdqa 448(%rsp), %ymm14\n"
+        "  vmovdqa 480(%rsp), %ymm15\n"
+        "  mov 512(%rsp), %rsp\n"
+        "  pop %r11\n  pop %r10\n  pop %r9\n  pop %r8\n"
+        "  pop %rdi\n  pop %rsi\n  pop %rdx\n  pop %rcx\n  pop %rax\n"
+        "  lea 128(%rsp), %rsp\n"
+        "  mov 0x258(%rbx), %rax\n"
+        "  push $0xe784d3\n"
+        "  ret\n"
+        ".size vr_cam_entry, .-vr_cam_entry\n"
+        ".popsection\n");
+
+/* the VR thread, at each flag poll: the hook's slot holds vr_cam_entry while VR runs, VR_HEAD_FLAG exists and the
+ * loader put the jump in (VR_VA_CAM_OK); each switch-on takes the head's facing then as straight ahead */
+static void vr_head_arm(bool vr_on)
+{
+    struct stat st;
+    const bool want = vr_on && stat(VR_HEAD_FLAG, &st) == 0;
+    const bool hook = *(volatile uint64_t *)(uintptr_t)(GAME_BASE + VR_VA_CAM_OK) == VR_CAM_OK_MAGIC;
+    const bool on = want && hook;
+    static bool s_told = false;
+    if (want && !hook && !s_told)
+    {
+        s_told = true;
+        flog(VR_LOG, "head tracking: asked for, but the loader's camera hook is not in (see gta6-fg-loader.txt)\n");
+    }
+    if (on == g_vr_head_on)
+        return;
+    volatile uint64_t *slot = (volatile uint64_t *)(uintptr_t)(GAME_BASE + VR_VA_CAM_SLOT);
+    if (on)
+    {
+        g_vr_head_recenter = true;
+        g_vr_head_on = true;
+        *slot = (uint64_t)(uintptr_t)&vr_cam_entry;
+    }
+    else
+    {
+        g_vr_head_on = false;
+        *slot = 0;
+    }
+    flog(VR_LOG, "head tracking: %s\n", on ? "on (the game camera follows the head; the facing now is straight ahead)" : "off");
 }
 
 static vr_plan vr_plan_block(uint64_t now)
@@ -600,6 +965,7 @@ static uint64_t g_vr_next_frame = 0;
  * block's pairs are drawn from, and their push constants. True when the pairs can be recorded. Always eye pairs
  * while mvfg runs: with no baseline (flat) the pair is the same picture twice (k = 0), which keeps the 10-bit unpack
  * in one place - the TV buffers, registered as RGBA8, would show packed 2:10:10:10 words as rainbow colours. */
+/* step 3: the pose is vr_block_head's, looked up before the generator recorded */
 static bool vr_record_begin(uint64_t seq)
 {
     const float ipd = g_vr_ipd_mm;
@@ -610,7 +976,7 @@ static bool vr_record_begin(uint64_t seq)
     float tw = g_vr_tan;
     if (g_vr_tan_auto && g_fg_block_vfov > 0.2f && g_fg_block_vfov < 3.0f)
     {
-        tw = fminf(3.0f, tanf(0.5f * g_fg_block_vfov) * (16.0f / 9.0f));
+        tw = fminf(3.0f, tanf(0.5f * g_fg_block_vfov) * (16.0f / 9.0f) * g_vr_tan_scale);
         g_vr_tan = tw;
         static float s_logged_tw = 0.0f;
         static uint32_t s_logs = 0;
@@ -623,14 +989,24 @@ static bool vr_record_begin(uint64_t seq)
                  (double)(2.0f * atanf(tw) * 57.29578f));
         }
     }
-    /* the head pose the pairs are drawn from (and submitted with), about when they show; the window turns after it */
+    /* the head pose the pairs are drawn from (and submitted with). Step 3: the pose GTA drew this block's real frame
+     * from (its near plane's tag, vr_cam_hook), and the window is that view. Else: the pose about when they show, the
+     * window turning after it. */
     vr_pose head;
-    if (vr_head_pose(sceKernelGetProcessTime() + VR_RENDER_AHEAD_US, &head))
-        vr_window_follow(head.quat, tw);
+    const bool head_cam = g_vr_head_on;
+    if (head_cam)
+        head = g_vr_pose_cur;
     else
-    { /* none: drawn from the window's facing, the reprojection turns it (step 1's way) */
-        memset(&head, 0, sizeof(head));
-        vr_window_quat(head.quat);
+    {
+        if (vr_head_pose(sceKernelGetProcessTime() + VR_RENDER_AHEAD_US, &head))
+            vr_window_follow(head.quat, tw);
+        else
+        { /* none: drawn from the window's facing, the reprojection turns it (step 1's way) */
+            memset(&head, 0, sizeof(head));
+            vr_window_quat(head.quat);
+        }
+        g_vr_pose_prev = head; /* every pair this one: the window turns in the shader */
+        g_vr_pose_cur = head;
     }
     vr_stereo_push pc = {};
     pc.seq = (uint32_t)seq;
@@ -641,7 +1017,7 @@ static bool vr_record_begin(uint64_t seq)
     pc.near_z = g_fg_block_near;
     /* an eye's focal length in eye pixels (1920 across the window's 2 x tangent) x the baseline in metres */
     pc.k = ipd > 0.0f ? (float)(VR_FRAME_W / 4u) / tw * (ipd * 0.001f) : 0.0f;
-    pc.cap = VR_DISPARITY_CAP;
+    pc.cap = g_vr_cap;
     pc.flags = (g_fg_hdr ? 1u : 0u) | (g_fg_hud_mask ? 2u : 0u);
     pc.tw = tw;
     pc.fov[0] = g_vr_fov[0];
@@ -651,6 +1027,14 @@ static bool vr_record_begin(uint64_t seq)
     pc.fov[4] = g_vr_fov[2];
     pc.fov[5] = g_vr_fov[3];
     pc.sharp = g_vr_sharp;
+    pc.white = g_vr_white;
+    pc.stab = g_fg_stab_seq == seq ? 1u : 0u;
+    if (head_cam)
+    { /* the window is the view drawn: no turn */
+        for (int i = 0; i < 9; i++)
+            pc.rot[i] = i % 4 == 0 ? 1.0f : 0.0f;
+    }
+    else
     { /* head to window: the window's rotation transposed, after the head's */
         float wq[4], rw[9], rh[9];
         vr_window_quat(wq);
@@ -661,20 +1045,22 @@ static bool vr_record_begin(uint64_t seq)
                 pc.rot[i * 3 + j] = rw[0 * 3 + i] * rh[0 * 3 + j] + rw[1 * 3 + i] * rh[1 * 3 + j] + rw[2 * 3 + i] * rh[2 * 3 + j];
     }
     g_vr_block_pc = pc;
-    g_vr_block_pose[seq & 7u] = head;
     g_vr_stereo_blocks++;
     return true;
 }
 
 /* the next frame's eye pair, into its slot (frame % VR_EYES): from generated frame `gen` (its output image and
  * per-time depth: read before the generator's next round overwrites them), or the real frame (gen < 0: its ring
- * image and the dilated snapshot). Its number. */
-static uint64_t vr_record_pair(VkCommandBuffer cmd, uint32_t target, int gen)
+ * image and the dilated snapshot), at content time t (1 = the real frame). Its number; its render pose is the
+ * block's at t (g_vr_frame_pose): B's when the generator kept B's head orientation (vr_block_head). */
+static uint64_t vr_record_pair(VkCommandBuffer cmd, uint32_t target, int gen, float t)
 {
     const uint64_t frame = g_vr_next_frame++;
+    g_vr_frame_pose[frame & 7u] = g_fg_head.applied ? g_vr_pose_cur : vr_pose_lerp(g_vr_pose_prev, g_vr_pose_cur, t);
     vr_stereo_push pc = g_vr_block_pc;
     VkDescriptorSet set = gen >= 0 ? g_vr_st_gen[gen][target & 1u] : g_vr_st_real[g_fg_block_count % 3];
     pc.slot = (uint32_t)(frame % VR_EYES);
+    pc.tg = gen >= 0 ? t : 1.0f;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vr_st_pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vr_st_layout, 0, 1, &set, 0, nullptr);
     /* the marks are this frame's: written (one thread per depth texel), read by the warp, cleared */
@@ -823,8 +1209,11 @@ static int vr_init(void)
         uint8_t ip[0x48];
         memset(ip, 0, sizeof(ip));
         *(uint32_t *)(ip + 0x00) = 0x48;
-        *(int32_t *)(ip + 0x08) = 700;
-        *(int32_t *)(ip + 0x0c) = 700;
+        const float pf = vr_read_number(VR_PRIO_FLAG, (float)VR_PRIO_DEFAULT, 256.0f, 767.0f);
+        const int32_t prio = pf < 0.0f ? VR_PRIO_DEFAULT : (int32_t)pf;
+        flog(VR_LOG, "tracker: its threads at priority %d\n", (int)prio);
+        *(int32_t *)(ip + 0x08) = prio;
+        *(int32_t *)(ip + 0x0c) = prio;
         *(uint64_t *)(ip + 0x10) = 0x1f00;
         *(uint64_t *)(ip + 0x18) = 0x1f00;
         *(void **)(ip + 0x20) = twork;
@@ -950,8 +1339,6 @@ static bool vr_av_gate(bool restore)
          (unsigned long long)((sceKernelGetProcessTime() - t0) / 1000u));
     return true;
 }
-
-static float vr_read_number(const char *path, float dflt, float lo, float hi); /* below */
 
 static bool vr_output_start(void)
 {
@@ -1098,6 +1485,128 @@ static void vr_ring_release(void)
          (int)count, states[0], states[1], states[2], (unsigned long long)g_vr_releases);
 }
 
+/* display timing (VR_TIMING_FLAG): each frame's turn on the VR port (VideoOut's flip status: the number of the frame
+ * flipped last, the time it was flipped) against the display time Hmd2 predicted for it, and how far ahead of its
+ * begin that prediction lay */
+struct vr_timing
+{
+    uint64_t n, skipped, none_new;
+    float sum, sum2, lo, hi, ahead_lo, ahead_hi;
+    int32_t pending_hi;
+    uint32_t q_lo, q_hi;
+};
+static vr_timing g_vr_tm = {0, 0, 0, 0.0f, 0.0f, 1e9f, -1e9f, 1e9f, -1e9f, 0, ~0u, 0};
+static uint64_t g_vr_tm_disp[256], g_vr_tm_frame[256]; /* by frame & 255: its number, its predicted display time */
+static volatile bool g_vr_timing_on = false;
+static volatile uint32_t g_vr_phase_us = VR_BEGIN_PHASE_US;
+
+static void vr_timing_sample(void)
+{
+    static int64_t s_last = -1;
+    vr_timing &m = g_vr_tm;
+    const uint32_t q = __atomic_load_n(&g_vr_q_tail, __ATOMIC_ACQUIRE) - __atomic_load_n(&g_vr_q_head, __ATOMIC_ACQUIRE);
+    m.q_lo = q < m.q_lo ? q : m.q_lo;
+    m.q_hi = q > m.q_hi ? q : m.q_hi;
+    uint64_t st[16] = {0};
+    if (sceVideoOutGetFlipStatus(g_vr_vh, st) != 0)
+        return;
+    const int64_t arg = (int64_t)st[3];
+    const int32_t pending = (int32_t)(st[6] >> 32);
+    m.pending_hi = pending > m.pending_hi ? pending : m.pending_hi;
+    if (arg == s_last)
+    {
+        m.none_new++;
+        return;
+    }
+    if (s_last >= 0 && arg > s_last + 1)
+        m.skipped += (uint64_t)(arg - s_last - 1);
+    s_last = arg;
+    if (arg < 0 || g_vr_tm_frame[arg & 255] != (uint64_t)arg)
+        return;
+    const float e = (float)(int64_t)(st[1] - g_vr_tm_disp[arg & 255]) / 1000.0f;
+    m.n++;
+    m.sum += e;
+    m.sum2 += e * e;
+    m.lo = e < m.lo ? e : m.lo;
+    m.hi = e > m.hi ? e : m.hi;
+}
+
+static void vr_timing_log(void)
+{
+    vr_timing &m = g_vr_tm;
+    const float mean = m.n ? m.sum / (float)m.n : 0.0f;
+    const float sd = m.n ? sqrtf(fmaxf(0.0f, m.sum2 / (float)m.n - mean * mean)) : 0.0f;
+    flog(VR_LOG, "timing: flipped %llu (skipped %llu, no new flip %llu) | flipped - predicted %.2f +- %.2f ms [%.2f, "
+         "%.2f] | predicted - begin [%.1f, %.1f] ms | flips pending <= %d | queue %u..%u, trims %llu | phase %u us | "
+         "camera pose %s, longest %u us\n",
+         (unsigned long long)m.n, (unsigned long long)m.skipped, (unsigned long long)m.none_new, (double)mean,
+         (double)sd, (double)m.lo, (double)m.hi, (double)m.ahead_lo, (double)m.ahead_hi, (int)m.pending_hi,
+         m.q_lo, m.q_hi, (unsigned long long)g_vr_q_trims, (unsigned)g_vr_phase_us,
+         g_vr_head_direct ? "asked in GTA's thread" : "published", (unsigned)g_vr_cam_pose_us_max);
+    g_vr_cam_pose_us_max = 0;
+    m = {0, 0, 0, 0.0f, 0.0f, 1e9f, -1e9f, 1e9f, -1e9f, 0, ~0u, 0};
+}
+
+/* diagnostics, VR_GRAB_FLAG (file): a crop of each eye of the next VR_GRAB_N frames on show, in their order, copied
+ * after each is submitted into g_vr_grab for a debugger to read (its address logged); the flag goes once they are in.
+ * vr_grab_hdr, then per frame the left eye's crop and the right's (rows y0 .. + h, each eye's middle w columns, RGBA8).
+ * The same frame number twice in a row: no new pair that refresh. */
+#define VR_GRAB_N 24u
+#define VR_GRAB_W 768u
+#define VR_GRAB_H 96u
+struct vr_grab_hdr
+{
+    uint64_t magic, n, frames[VR_GRAB_N], tsc[VR_GRAB_N];
+    uint32_t w, h, y0, x0[2];
+};
+static uint8_t *g_vr_grab = nullptr;
+static uint32_t g_vr_grab_n = 0;
+static bool g_vr_grab_armed = false;
+
+static void vr_grab_arm(void)
+{
+    if (!g_vr_grab)
+        g_vr_grab = (uint8_t *)malloc(sizeof(vr_grab_hdr) + (size_t)VR_GRAB_N * 2u * VR_GRAB_H * VR_GRAB_W * 4u);
+    if (!g_vr_grab)
+    {
+        unlink(VR_GRAB_FLAG);
+        flog(VR_LOG, "grab: no memory\n");
+        return;
+    }
+    vr_grab_hdr *const h = (vr_grab_hdr *)g_vr_grab;
+    memset(h, 0, sizeof(*h));
+    h->magic = 0x0031424152475256ull; /* "VRGRAB1" */
+    h->w = VR_GRAB_W;
+    h->h = VR_GRAB_H;
+    h->y0 = (VR_FRAME_H - VR_GRAB_H) / 2u;
+    h->x0[0] = VR_EYE_GUARD + (VR_FRAME_W / 2u - VR_GRAB_W) / 2u;
+    h->x0[1] = 2u * VR_EYE_GUARD + VR_FRAME_W / 2u + (VR_FRAME_W / 2u - VR_GRAB_W) / 2u;
+    g_vr_grab_n = 0;
+    g_vr_grab_armed = true;
+    flog(VR_LOG, "grab: armed, %u frames into %p\n", VR_GRAB_N, (void *)g_vr_grab);
+}
+
+static void vr_grab_frame(bool pair, uint64_t frame)
+{
+    if (!g_vr_grab_armed || !pair || !g_vr_eye)
+        return;
+    vr_grab_hdr *const h = (vr_grab_hdr *)g_vr_grab;
+    const uint8_t *const slot = g_vr_eye + (size_t)(frame % VR_EYES) * VR_EYE_BYTES;
+    uint8_t *dst = g_vr_grab + sizeof(vr_grab_hdr) + (size_t)g_vr_grab_n * 2u * VR_GRAB_H * VR_GRAB_W * 4u;
+    for (int e = 0; e < 2; e++)
+        for (uint32_t y = 0; y < VR_GRAB_H; y++, dst += VR_GRAB_W * 4u)
+            memcpy(dst, slot + ((size_t)(h->y0 + y) * VR_EYE_TEX_W + h->x0[e]) * 4u, VR_GRAB_W * 4u);
+    h->frames[g_vr_grab_n] = frame;
+    h->tsc[g_vr_grab_n] = tsc();
+    h->n = ++g_vr_grab_n;
+    if (g_vr_grab_n == VR_GRAB_N)
+    {
+        g_vr_grab_armed = false;
+        unlink(VR_GRAB_FLAG);
+        flog(VR_LOG, "grab: %u frames at %p\n", VR_GRAB_N, (void *)g_vr_grab);
+    }
+}
+
 static void vr_frame(uint64_t frame)
 {
     g_vr_frames++;
@@ -1134,6 +1643,13 @@ static void vr_frame(uint64_t frame)
     (void)g_vr.rep_predict(frame, &disp);
     if (!disp)
         disp = sceKernelGetProcessTime() + 20000u;
+    g_vr_tm_disp[frame & 255] = disp;
+    g_vr_tm_frame[frame & 255] = frame;
+    {
+        const float ahead = (float)(int64_t)(disp - sceKernelGetProcessTime()) / 1000.0f;
+        g_vr_tm.ahead_lo = ahead < g_vr_tm.ahead_lo ? ahead : g_vr_tm.ahead_lo;
+        g_vr_tm.ahead_hi = ahead > g_vr_tm.ahead_hi ? ahead : g_vr_tm.ahead_hi;
+    }
     const float tw = g_vr_tan, th = tw * (9.0f / 16.0f);
     const bool pair = b >= VR_EYE_BASE;
     /* an eye pair covers the headset's whole field of view (the window inside it, black around); a TV buffer is the
@@ -1206,6 +1722,8 @@ static void vr_frame(uint64_t frame)
         g_vr_ok++;
     else
         g_vr_submit_fails++;
+    vr_timing_sample();
+    vr_grab_frame(pair, s_last.frame);
 }
 
 /* a file's text: -1 = no file, else its length (0 = empty) */
@@ -1245,6 +1763,16 @@ static bool vr_poll_flag(void)
         g_vr_tan_auto = autosize;
         flog(VR_LOG, "window: %s\n", autosize ? "auto (the game's field of view: true size)" : "a fixed size");
     }
+    if (autosize)
+    {
+        const float v = n > 4 ? strtof(text + 4, nullptr) : 1.0f;
+        const float sc = v >= 0.5f && v <= 2.0f ? v : 1.0f;
+        if (sc != g_vr_tan_scale)
+        {
+            g_vr_tan_scale = sc;
+            flog(VR_LOG, "window: auto, %.3f x the game's field of view\n", (double)sc);
+        }
+    }
     if (!autosize)
     {
         const float v = n > 0 ? strtof(text, nullptr) : VR_TAN_DEFAULT;
@@ -1264,12 +1792,73 @@ static bool vr_poll_flag(void)
         g_vr_ipd_mm = ipd;
         flog(VR_LOG, "stereo: baseline %.1f mm%s\n", (double)ipd, ipd > 0.0f ? "" : " (flat: the TV's frame in both eyes)");
     }
+    const float cap = vr_read_number(VR_CAP_FLAG, VR_CAP_DEFAULT, 4.0f, 192.0f);
+    const float cp = cap < 0.0f ? VR_CAP_DEFAULT : cap;
+    if (cp != g_vr_cap)
+    {
+        g_vr_cap = cp;
+        flog(VR_LOG, "stereo: largest disparity %.0f eye px\n", (double)cp);
+    }
     const float sharp = vr_read_number(VR_SHARP_FLAG, VR_SHARP_DEFAULT, 0.0f, 1.0f);
     const float sh = sharp < 0.0f ? VR_SHARP_DEFAULT : sharp;
     if (sh != g_vr_sharp)
     {
         g_vr_sharp = sh;
         flog(VR_LOG, "stereo: sharpening %.2f\n", (double)sh);
+    }
+    const float white = vr_read_number(VR_WHITE_FLAG, VR_WHITE_DEFAULT, 40.0f, 2000.0f);
+    const float wh = white < 0.0f ? VR_WHITE_DEFAULT : white;
+    if (wh != g_vr_white)
+    {
+        g_vr_white = wh;
+        flog(VR_LOG, "stereo: HDR white at %.0f nits\n", (double)wh);
+    }
+    const float sn = vr_read_number(VR_STEADY_FLAG, VR_STEADY_DEFAULT, 0.02f, 1.0f);
+    const float sv = sn < 0.0f ? VR_STEADY_DEFAULT : sn;
+    if (sv != g_vr_steady)
+    {
+        g_vr_steady = sv;
+        flog(VR_LOG, "stereo: depth steadied over frames, this frame's share %.2f%s\n", (double)sv,
+             sv >= 1.0f ? " (off: each frame's own)" : "");
+    }
+    struct stat st;
+    if (!g_vr_grab_armed && stat(VR_GRAB_FLAG, &st) == 0)
+        vr_grab_arm();
+    const float lag = vr_read_number(VR_HEAD_LAG_FLAG, 0.0f, 0.0f, 3.0f);
+    const uint32_t lg = lag < 0.0f ? 0u : (uint32_t)lag;
+    if (lg != g_vr_head_lag)
+    {
+        g_vr_head_lag = lg;
+        flog(VR_LOG, "head tracking: submitting the pose %u camera calls before the tag's\n", lg);
+    }
+    const bool raw = stat(VR_HEAD_RAW_FLAG, &st) == 0;
+    if (raw != g_vr_head_raw)
+    {
+        g_vr_head_raw = raw;
+        flog(VR_LOG, "head tracking: generated frames %s\n",
+             raw ? "interpolate the head's turn (raw)" : "keep the real frame's head orientation");
+    }
+    const bool direct = stat(VR_HEAD_DIRECT_FLAG, &st) == 0;
+    if (direct != g_vr_head_direct)
+    {
+        g_vr_head_direct = direct;
+        flog(VR_LOG, "head tracking: the camera's pose %s\n",
+             direct ? "asked of the tracker in GTA's thread" : "published by the VR thread");
+    }
+    g_vr_timing_on = stat(VR_TIMING_FLAG, &st) == 0;
+    const float phase = vr_read_number(VR_PHASE_FLAG, (float)VR_BEGIN_PHASE_US, 0.0f, 11000.0f);
+    const uint32_t ph = phase < 0.0f ? VR_BEGIN_PHASE_US : (uint32_t)phase;
+    if (ph != g_vr_phase_us)
+    {
+        g_vr_phase_us = ph;
+        flog(VR_LOG, "pacing: each frame begins %u us after the VR port's vblank\n", ph);
+    }
+    const float gphase = vr_read_number(VR_GAME_PHASE_FLAG, (float)VR_GAME_PHASE_US, 0.0f, 11000.0f);
+    const uint32_t gph = gphase < 0.0f ? VR_GAME_PHASE_US : (uint32_t)gphase;
+    if (gph != g_vr_game_phase_us)
+    {
+        g_vr_game_phase_us = gph;
+        flog(VR_LOG, "pacing: the game's frames due %u us after a VR vblank\n", gph);
     }
     return true;
 }
@@ -1279,7 +1868,10 @@ static void vr_counters(const char *why)
     flog(VR_LOG,
          "%s: state %d output %d starts %llu | frames %llu ok %llu (eye pairs %llu) begin fails %llu (last 0x%08x) queue "
          "full %llu no frame %llu submit fails %llu (param 0x%08x flip 0x%08x) | latest %d device restarts %llu | "
-         "stereo blocks %llu, ring releases %llu | pose fails %llu (last 0x%08x), window %.1f %.1f deg | %u Hz, vblank "
+         "stereo blocks %llu (depth steadied %llu, from scratch %llu), ring releases %llu | pose fails %llu (last "
+         "0x%08x), window %.1f %.1f deg | head %d: camera "
+         "hooks %llu, poses found %llu missing %llu, camera calls behind at flip 0/1/2/3+ %llu %llu %llu %llu, pose "
+         "of -%u | %u Hz, vblank "
          "%llu late %llu, queue drops %llu holds %llu trims %llu stale %llu | plans 1/2/3 frames %llu %llu %llu, "
          "resets %llu skips %llu locked %llu, rounds+ %llu | flips vs game frame time %.2f ms, one behind %.2f ms (%llu)\n",
          why, g_vr_state, (int)g_vr_output, (unsigned long long)g_vr_starts, (unsigned long long)g_vr_frames,
@@ -1287,8 +1879,13 @@ static void vr_counters(const char *why)
          (unsigned)g_vr_last_begin_rc, (unsigned long long)g_vr_queue_full, (unsigned long long)g_vr_no_frame,
          (unsigned long long)g_vr_submit_fails, (unsigned)g_vr_last_param_rc, (unsigned)g_vr_last_submit_rc,
          (int)g_vr_latest, (unsigned long long)g_vr_device_restarts, (unsigned long long)g_vr_stereo_blocks,
+         (unsigned long long)g_fg_stab_blocks, (unsigned long long)g_fg_stab_fresh,
          (unsigned long long)g_vr_releases, (unsigned long long)g_vr_pose_fails, (unsigned)g_vr_pose_rc,
-         (double)(g_vr_win_yaw * 57.29578f), (double)(g_vr_win_pitch * 57.29578f), (unsigned)g_vr_hz,
+         (double)(g_vr_win_yaw * 57.29578f), (double)(g_vr_win_pitch * 57.29578f), (int)g_vr_head_on,
+         (unsigned long long)g_vr_cam_calls, (unsigned long long)g_vr_cam_found, (unsigned long long)g_vr_cam_missing,
+         (unsigned long long)g_vr_cam_lag[0], (unsigned long long)g_vr_cam_lag[1],
+         (unsigned long long)g_vr_cam_lag[2], (unsigned long long)g_vr_cam_lag[3], (unsigned)g_vr_head_lag,
+         (unsigned)g_vr_hz,
          (unsigned long long)g_vr_vblank, (unsigned long long)g_vr_late,
          (unsigned long long)g_vr_q_dropped, (unsigned long long)g_vr_q_holds, (unsigned long long)g_vr_q_trims,
          (unsigned long long)g_vr_q_stale,
@@ -1303,8 +1900,16 @@ static void vr_counters(const char *why)
 static void *vr_thread(void *arg)
 {
     (void)arg;
+    {
+        int old = -1;
+        (void)scePthreadGetprio(pthread_self(), &old);
+        const float pf = vr_read_number(VR_PRIO_FLAG, (float)VR_PRIO_DEFAULT, 256.0f, 767.0f);
+        const int prio = pf < 0.0f ? VR_PRIO_DEFAULT : (int)pf;
+        const int src = scePthreadSetprio(pthread_self(), prio);
+        flog(VR_LOG, "thread: priority %d -> %d (0x%08x)\n", old, prio, (unsigned)src);
+    }
     uint64_t period_ns = 1000000000ull / 90u;
-    uint64_t next_poll = 0, next_log = 0, next_try = 0, frame = 0;
+    uint64_t next_poll = 0, next_log = 0, next_try = 0, frame = 0, next_timing = 0;
     uint64_t last_begin_us = 0, vblank_us = 0; /* the last frame's begin, the VR port's last vblank (process time) */
     bool want = false;
     for (;;)
@@ -1313,6 +1918,7 @@ static void *vr_thread(void *arg)
         if (now >= next_poll)
         {
             want = vr_poll_flag();
+            vr_head_arm(want);
             next_poll = now + NS_TO_TSC(500000000ull);
         }
         if (!want || g_vr_state == VR_FAILED)
@@ -1359,10 +1965,13 @@ static void *vr_thread(void *arg)
             {
                 g_vr_vblank = vst[0];
                 vblank_us = vst[1];
+                const uint64_t t_us = sceKernelGetProcessTime(), t_tsc = tsc();
+                g_vr_vb_tsc = t_tsc - NS_TO_TSC((t_us > vst[1] ? t_us - vst[1] : 0ull) * 1000ull);
+                g_vr_vb_period_tsc = NS_TO_TSC(period_ns);
             }
             /* the first grid point half a period or more after the last begin */
             const uint64_t earliest = last_begin_us ? last_begin_us + period_us / 2u : now_us;
-            uint64_t due = vblank_us ? vblank_us + VR_BEGIN_PHASE_US : earliest;
+            uint64_t due = vblank_us ? vblank_us + g_vr_phase_us : earliest;
             if (due < earliest)
                 due += (earliest - due + period_us - 1u) / period_us * period_us;
             if (due > now_us)
@@ -1372,6 +1981,13 @@ static void *vr_thread(void *arg)
         }
         last_begin_us = sceKernelGetProcessTime();
         vr_frame(++frame);
+        if (g_vr_head_on && !g_vr_head_direct)
+            vr_head_publish(); /* the camera hook's pose (step 3), after the flip */
+        if (g_vr_timing_on && tsc() >= next_timing)
+        {
+            vr_timing_log();
+            next_timing = tsc() + NS_TO_TSC(1000000000ull);
+        }
         if (tsc() >= next_log)
         {
             vr_counters("running");
