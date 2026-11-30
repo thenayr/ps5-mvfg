@@ -162,7 +162,23 @@ Hmd2 stayed loaded in pid 868 (closed and terminated); VrTracker2 stayed loaded 
   - **`ConfigureLayout(3)` by `PROC_CALL` succeeded once** (rc 0; the headset went black: VR layout on, Hmd2 not in
     VR mode). Every later try fails, from our VR thread and by hand, after `ConfigureLayout(1)`, with the headset on
     or off. Not yet known what differed.
-  - Open: the service's policy for `0x802a000b` (it runs in another process); what HLA's hosts have that GTA lacks.
+  - The service is `SceSysAvControl.elf` (pid 53); `0x802a000b` is decoded in its handler (`+0x5b2e0` switch,
+    internal status `0x800b` → public `0x802a000b`). The Cinematic compositor is `SceSysAvControl` + `AgcCompositor.elf`
+    (57) + `SceVideoCore2K` (77); there is NO separate cinematic app to stop, and those are core system processes.
+  - **Root cause: the Shell launched GTA as a flat title and put the headset in Cinematic Mode, which owns the VR
+    panel.** Sony's docs confirm Cinematic Mode is exclusive to non-VR content; VR Mode starts only for VR titles
+    (and needs a play area). So a Shell-launched flat game cannot grab the panel at runtime — by design.
+  - **Tried and FAILED (2026-11-30): the `appinfo.db` VR attributes do not flip the Shell.** The PSVR2-app bit
+    `ATTRIBUTE3 0x400` ("PSVR2 supported") is already set — that is the persistent Gate A edit (`ps-patch-system`
+    `gta6-dump/vr/HANDOFF.md`). Adding `0x800` ("PSVR2 required", both bits = a VR-required title per andshrew's
+    attribute map) → `0x0a400c50`, relaunched: GTA still booted flat/Cinematic, `EnableVrMode` still `0x80290019`.
+    Reverted to `0x0a400450`. tbl_appinfo has no other VR key. So the Shell's cinematic-vs-VR decision reads a
+    different source (package param.json / content type / SceShellUI logic), not the mms appinfo.db attributes.
+    (Caution: raw byte-patching appinfo.db races mms's launch-time writes and broke an index once; repair by local
+    `REINDEX`+UPDATE then full-file overwrite at ≤1023-byte WRITEs, bump the change counter at offset 0x18/0x5c.)
+  - Next: RE SceShellUI/SceShellCore's launch-mode decision (what it reads to pick VR Mode), or test package-level
+    param.json VR flags. The `ps-patch-system` ShellCore `GetAppInfo` hook (`host/shellcode/shellcore_attribute.cpp`)
+    can set attributes live at launch, reversibly — but only helps if the decision reads that appinfo.
 - Window size: unmeasured (everything seen so far was Cinematic Mode).
 
 **2. Stereo. Code written 2026-11-30 (uncommitted); blocked on Gate B.**
