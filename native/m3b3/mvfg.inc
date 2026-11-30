@@ -447,8 +447,22 @@ static void fg_dispatch(VkCommandBuffer cmd, int pass, VkDescriptorSet set, cons
     vkCmdDispatch(cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1);
 }
 
-/* the worker, in place of LSFG's Record: true when this block writes `gens` generated frames into output set target */
-static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
+/* flip intervals against the game's frame time (mvfg_record): blocks, summed |difference| in us against this block's
+ * frame time and the last one's */
+static uint64_t g_fg_clock_n = 0, g_fg_clock_err_us[2] = {0, 0};
+
+/* the last generator round, for a second one in the same block (vr.inc's third frame on the headset's refresh) */
+static struct
+{
+    uint64_t seq, count;
+    fg_push pc;
+    uint32_t lw[FG_LEVELS + 1], lh[FG_LEVELS + 1];
+} g_fg_round = {~0ull, 0, {}, {}, {}};
+static uint64_t g_fg_extra_rounds = 0;
+
+/* the worker, in place of LSFG's Record: true when this block writes `gens` generated frames into output set target,
+ * at times t0 (and t1) between the last real frame (0) and this one (1) */
+static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target, float t0, float t1)
 {
     const uint64_t count = g_backend->Advance();
     uint32_t words[3][8];
@@ -460,6 +474,33 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     }
     ps5vk_gta6_set_raw_view(g_mv_views[0], words[0]);
     ps5vk_gta6_set_raw_view(g_mv_views[1], words[1]);
+    { /* the game's own clock: its upscaler input +0x38 is the frame time in ms (FSR2's frameTimeDelta; console
+       * 2026-12-01: 24.7 .. 25.4 against flips 25.00 apart). Logged for the first blocks, and how far the flip
+       * intervals the headset's frame times come from stray from it, against this block's and the last one's */
+        static uint64_t s_last = 0;
+        static uint32_t s_logs = 0;
+        static float s_dt_last = 0.0f;
+        const uint64_t now = tsc();
+        float f[4];
+        memcpy(f, &in[6], sizeof(f));
+        const double flip_ms = s_last ? (double)TSC_NS(s_last, now) / 1e6 : 0.0;
+        if (s_last && s_logs < 24)
+        {
+            s_logs++;
+            flog("/data/gta6-worker.txt",
+                 "clock: block %llu flip-to-flip %.2f ms | in+0x30 %08x %08x %08x %08x = %g %g %g %g\n",
+                 (unsigned long long)seq, flip_ms, (unsigned)in[6], (unsigned)(in[6] >> 32), (unsigned)in[7],
+                 (unsigned)(in[7] >> 32), (double)f[0], (double)f[1], (double)f[2], (double)f[3]);
+        }
+        if (flip_ms > 5.0 && flip_ms < 100.0 && f[2] > 5.0f && f[2] < 100.0f && s_dt_last > 5.0f && s_dt_last < 100.0f)
+        {
+            g_fg_clock_n++;
+            g_fg_clock_err_us[0] += (uint64_t)(fabs(flip_ms - (double)f[2]) * 1000.0);
+            g_fg_clock_err_us[1] += (uint64_t)(fabs(flip_ms - (double)s_dt_last) * 1000.0);
+        }
+        s_dt_last = f[2];
+        s_last = now;
+    }
     if (gens < 1 || gens > 2)
         gens = 1;
     /* Extract live render dimensions (DRS-aware) from the motion-vector RDNA2 image descriptor */
@@ -500,8 +541,8 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     fg_push pc = {};
     pc.seq = (uint32_t)seq;
     pc.ntimes = gens;
-    pc.t0 = gens == 2 ? 1.0f / 3.0f : 0.5f;
-    pc.t1 = 2.0f / 3.0f;
+    pc.t0 = t0;
+    pc.t1 = t1;
     pc.hud_mask = (g_fg_hud_mask ? 1u : 0u) | (g_fg_hdr ? 2u : 0u); /* bit 1: 10-bit display buffers (mvfg.comp) */
     pc.rw = rw;
     pc.rh = rh;
@@ -570,6 +611,53 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         pc.half_ = g;
         fg_dispatch(cmd, 6, g_fg_set_resolve[count % 3][g][target & 1], pc, FG_OW, FG_OH);
     }
+    g_fg_round.seq = seq;
+    g_fg_round.count = count;
+    g_fg_round.pc = pc;
+    memcpy(g_fg_round.lw, lw, sizeof(lw));
+    memcpy(g_fg_round.lh, lh, sizeof(lh));
     g_fg_gen_blocks++;
+    return true;
+}
+
+/* a second round in the same block, after mvfg_record's: one more frame at time t into output 0 of set `target`,
+ * once whatever read that output's first frame has run (the driver orders the dispatches in the stream). Prep clears
+ * the keys and level 0 the round scatters into, and its dilation of the same snapshot comes out the same; the HUD
+ * tags (pass 7) are the block's already. */
+static bool mvfg_record_extra(VkCommandBuffer cmd, uint64_t seq, uint32_t target, float t)
+{
+    if (g_fg_round.seq != seq)
+        return false;
+    fg_push pc = g_fg_round.pc;
+    const uint32_t *lw = g_fg_round.lw, *lh = g_fg_round.lh;
+    pc.ntimes = 1;
+    pc.t0 = t;
+    pc.rw = lw[0];
+    pc.rh = lh[0];
+    fg_dispatch(cmd, 1, g_fg_set_prep, pc, lw[0], lh[0]);
+    fg_dispatch(cmd, 2, g_fg_set_scatter, pc, lw[0], lh[0]);
+    fg_dispatch(cmd, 3, g_fg_set_scatter2, pc, lw[0], lh[0]);
+    for (int l = 0; l < FG_LEVELS; l++)
+    {
+        pc.rw = lw[l];
+        pc.rh = lh[l];
+        pc.dw = lw[l + 1];
+        pc.dh = lh[l + 1];
+        fg_dispatch(cmd, 4, g_fg_set_down[0][l], pc, lw[l + 1], lh[l + 1]);
+    }
+    for (int l = FG_LEVELS - 1; l >= 0; l--)
+    {
+        pc.rw = lw[l];
+        pc.rh = lh[l];
+        pc.dw = lw[l + 1];
+        pc.dh = lh[l + 1];
+        fg_dispatch(cmd, 5, g_fg_set_up[0][l], pc, lw[l], lh[l]);
+    }
+    pc.rw = lw[0];
+    pc.rh = lh[0];
+    pc.t = t;
+    pc.half_ = 0;
+    fg_dispatch(cmd, 6, g_fg_set_resolve[g_fg_round.count % 3][0][target & 1], pc, FG_OW, FG_OH);
+    g_fg_extra_rounds++;
     return true;
 }

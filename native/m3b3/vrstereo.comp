@@ -44,6 +44,7 @@ layout(push_constant) uniform PC
     float tw;     // the window's half-width tangent (16:9)
     float out_l, in_l, out_r, in_r, top, bottom; // the headset's tangents per eye: temple, nose, up, down
     float rot[9]; // the head's frame to the window's, rows (x right, y up, -z ahead)
+    float sharp;  // contrast-adaptive sharpening, 0 = off .. 1
 } pc;
 
 layout(set = 0, binding = 0) uniform sampler2D src;                 // the frame, 3840x2176 tiled
@@ -77,6 +78,19 @@ vec4 fetch(ivec2 p)
     const uvec4 u = uvec4(b * 255.0 + 0.5);
     const uint w = u.r | (u.g << 8u) | (u.b << 16u) | (u.a << 24u);
     return vec4(float(w & 1023u), float((w >> 10u) & 1023u), float((w >> 20u) & 1023u), float(w >> 30u) * 341.0) / 1023.0;
+}
+
+// the frame at 4K position q, bilinear (the packed 10-bit words unpacked first)
+vec4 frame_at(vec2 q)
+{
+    if ((pc.flags & 1u) == 0u)
+        return textureLod(src, q / vec2(textureSize(src, 0)), 0.0);
+    const vec2 g = q - 0.5;
+    const ivec2 i = ivec2(floor(g));
+    const vec2 f = g - vec2(i);
+    const vec4 c00 = fetch(i), c10 = fetch(i + ivec2(1, 0));
+    const vec4 c01 = fetch(i + ivec2(0, 1)), c11 = fetch(i + ivec2(1, 1));
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
 // the window cell of eye e (window eye px x 4K row) in the marks
@@ -205,17 +219,21 @@ void main()
         return;
     }
     const vec2 q = vec2(mm * 2.0, y);
-    vec4 c;
-    if ((pc.flags & 1u) != 0u)
+    vec4 c = frame_at(q);
+    if (pc.sharp > 0.0)
     {
-        const vec2 g = q - 0.5;
-        const ivec2 i = ivec2(floor(g));
-        const vec2 f4 = g - vec2(i);
-        const vec4 c00 = fetch(i), c10 = fetch(i + ivec2(1, 0));
-        const vec4 c01 = fetch(i + ivec2(0, 1)), c11 = fetch(i + ivec2(1, 1));
-        c = mix(mix(c00, c10, f4.x), mix(c01, c11, f4.x), f4.y);
+        // AMD's contrast-adaptive sharpening (FidelityFX CAS, its light form): the neighbours one eye pixel away in
+        // the frame (frame px per eye px near the middle of the view), weighted by the room the local contrast leaves
+        const float th2 = pc.tw * 0.5625;
+        const vec2 step = max(vec2(1.0), vec2(float(FRAME_W) / (2.0 * pc.tw) / (float(EYE_W) / (left_t + right_t)),
+                                              (pc.top + pc.bottom) / (2.0 * th2)));
+        const vec3 n = frame_at(q - vec2(0.0, step.y)).rgb, so = frame_at(q + vec2(0.0, step.y)).rgb;
+        const vec3 we = frame_at(q - vec2(step.x, 0.0)).rgb, ea = frame_at(q + vec2(step.x, 0.0)).rgb;
+        const vec3 mn = min(c.rgb, min(min(n, so), min(we, ea)));
+        const vec3 mx = max(c.rgb, max(max(n, so), max(we, ea)));
+        const vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0));
+        const vec3 wgt = amp * (-1.0 / mix(8.0, 5.0, clamp(pc.sharp, 0.0, 1.0)));
+        c.rgb = clamp((c.rgb + (n + so + we + ea) * wgt) / (1.0 + 4.0 * wgt), 0.0, 1.0);
     }
-    else
-        c = textureLod(src, q / vec2(textureSize(src, 0)), 0.0);
     eye.w[pc.slot * SLOT_WORDS + word] = packUnorm4x8(c);
 }

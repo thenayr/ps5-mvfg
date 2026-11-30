@@ -1,8 +1,9 @@
 # GTA VI in the PSVR2, in 3D (design, 2026-11-30)
 
-Status (2026-12-01): **the game shows in the PSVR2, in 3D, at true size.** Gate B (the VR display layout) is opened by
-the loader patching `SceSysAvControl`'s layout gate on request (§6 step 1). Step 2's eye pairs are head-locked with a
-room-fixed window at the game's own field of view; console-verified. Next: step 3, the game camera following the head.
+Status (2026-12-01): **the game shows in the PSVR2, in 3D, at true size, smoothly** (90 Hz, the game held to 30 fps,
+2 generated frames and the real one per game frame). Gate B (the VR display layout) is opened by the loader patching
+`SceSysAvControl`'s layout gate on request (§6 step 1). Step 2's eye pairs are head-locked with a room-fixed window at
+the game's own field of view; console-verified. Next: step 3, the game camera following the head.
 - The headset path is `native/m3b3/vr.inc` (§6 step 1), after the 2026-11-29 attempt (`gta6-dump/vr/HANDOFF.md` in
   the patch-system repo) and step 0's probes (§2).
 - That attempt's blocker, GPU memory, is gone (§2).
@@ -113,20 +114,20 @@ is known.
 
 Yes, and they are what makes it comfortable.
 
-- The game renders 40 fps; the PSVR2 runs at 120 Hz (`EnableVrMode(0x2000f)`).
+- The PSVR2 runs at 90 Hz (`EnableVrMode(0x2000c)`; `/data/gta6-fg-vr-hz` = 120 for `0x2000f`), and while it shows
+  the game the flip hook's limiter holds GTA to a third of that: 30 fps (`/data/gta6-fg-vr-fps` overrides).
 - **Hmd2's reprojection on its own** re-shows the last frame turned to the newest head pose. That covers head
-  rotation, but anything moving in the world (cars, the game camera following the stick) jumps at 40.
-- **FG frames on top** make the world's motion 120 too. The pipeline already produces 2 generated + 1 real per
-  game frame for the TV; in VR each of those 3 becomes a stereo pair submitted at 120 Hz.
-- Reprojection then only corrects the few milliseconds of head turn since each frame was made.
+  rotation, but anything moving in the world (cars, the game camera following the stick) jumps at 30.
+- **FG frames on top** make the world's motion 90 too: each game frame becomes 2 generated pairs and the real pair,
+  one per refresh.
+- Reprojection then only corrects the head turn since each frame was made.
 
-**Cost:**
-- Today's FG resolves 2 generated frames at 3840×2160 (8.3 MP each).
-- In VR it resolves 3 stereo pairs at 2 × 1280×1440 (3.7 MP each).
-- The real frame becomes a pair too, since it needs parallax.
-- The extra per-eye scatter runs at render resolution.
-- Estimate: about today's FG cost. The TV's 4K output, now dropped, pays for the eyes.
-- To be measured in step 2.
+**GPU headroom is what keeps it smooth (console 2026-12-01).** Hmd2's reprojection runs on the GPU too. With GTA
+uncapped and GPU-bound (33–38 fps) the VR port counted only 67–81 vblanks a second: refreshes the headset missed,
+each a hitch, worst with head movement. At a 40 fps cap it counted 90; held to 30 at 90 Hz it counts 90 with no
+holds, drops or stale frames. VI-Patch's "PS5 preset on PS5 Pro with PSSR" (with "PSSR off", the base PS5's path
+through the same fallback upscaler) and 1080p/720p are in the console's patch XML for more headroom; its TAA preset
+rewires the upscaler mvfg reads and is left out. Not yet measured: the eye pairs' own GPU time per block.
 
 ## 6. Steps, each with its check
 
@@ -217,10 +218,10 @@ what was tried before the opening.
 
 **2. Stereo, head-locked, true size. Done 2026-12-01, console-verified** (depth right, eyes not swapped, no side
 images at any head angle, scale feels true in first person).
-- `vrstereo.comp` (backward disparity warp per eye, from mvfg's per-time depth) writes 6 eye pairs (2 output sets ×
-  gen 1, gen 2, real) into one 246 MiB host-visible buffer, VR buffers 4..9, in mvfg's inline block; HUD boxes at
-  zero disparity; baseline `/data/gta6-fg-vr-ipd` (mm, default 63, 0 = flat). Three passes per pair: mark where
-  each depth texel lands (window space), warp, clear the marks.
+- `vrstereo.comp` (backward disparity warp per eye, from mvfg's per-time depth) writes each frame's eye pair into
+  one of 7 slots in turn (frame number mod 7) of one 288 MiB host-visible buffer, VR buffers 4..10, in mvfg's inline
+  block; HUD boxes at zero disparity; baseline `/data/gta6-fg-vr-ipd` (mm, default 63, 0 = flat). Three passes per
+  pair: mark where each depth texel lands (window space), warp, clear the marks.
 - **Texture:** 4992×2160 linear RGBA8: a 384-column black band, the left eye's 1920 columns, a band, the right
   eye's, a band. Hmd2 ignores the sampler's address mode (HLA's `0x92` and a clamp-to-border word behaved alike) and
   reads past an eye's rectangle into the texture; without the bands, the other eye's picture showed at the side.
@@ -235,10 +236,22 @@ images at any head angle, scale feels true in first person).
   (FSR2's `cameraFovAngleVertical`, radians). First person reports 96.7° tall = 127° wide; the earlier fixed 95°
   window showed everything at 55% of its angular size at its true stereo distance, which read as a miniature world.
   A number in the flag still fixes the size. Aiming zoom shrinks an `auto` window (true size undoes the zoom).
-- **Pacing:** the present thread queues each block's pairs, the VR thread shows the oldest at every 120 Hz refresh
-  (at most 3 waiting, a full queue drops its oldest). Scheduling pairs by due time on the game's clock dropped or
-  held one whenever the game's flips jittered, choppy below a steady 40 fps.
-- Open: the picture is soft at the 127° size; GPU time per block not yet measured against FG alone.
+- **Sharpening:** contrast-adaptive (CAS-style, the frame read at the eye pixel and 4 neighbours an eye pixel apart),
+  `/data/gta6-fg-vr-sharp` 0 .. 1, default 0.6, live.
+- **Frame times (`vr_plan_block`):** a cursor walks the 90 Hz grid in content time (the worker's flip times); each
+  grid point inside a game frame is a frame generated at that t, at most 3 (mvfg's round makes 2, a second round the
+  third, `mvfg_record_extra`). A game frame a whole number of refreshes long (within 3%: the 30 fps hold) locks the
+  grid onto the real frames: 1/3, 2/3 generated, then the real one. The upscaler input's `+0x38` is the game's own
+  frame time in ms (FSR2's `frameTimeDelta`); it strays 0.6 ms on average from the flip intervals.
+- **Pacing:** the present thread queues each block's pairs; the VR thread begins one frame per refresh, 1 ms after
+  the VR port's last vblank (its time, carried on by whole periods), and shows the oldest. Each queued entry carries
+  its render pose. At most a frame of cushion stays: more for 30 blocks in a row drops the oldest. A slot is drawn
+  over 7 frames later, in the block three after at the earliest, so a queued pair is never overwritten before it
+  shows. Mistakes on the way (console 2026-12-01): period − 300 µs pacing began 1.35% too many frames (HLA saw the
+  same); following the vblank *count* (HLA's cure) fed back and filled the queue; 6 slots by (output set, kind) and a
+  per-slot pose let a later block draw over queued pairs ("rubberbanding") and gave them the wrong head pose.
+- Open: the picture is soft at the 127° size; free direct memory after the 288 MiB buffer is about 211 MiB before
+  the VR init's 129 MiB, which leaves little for larger eye images.
 
 **3. Head tracking (optional).**
 - Find the game camera's rotation with a hardware watchpoint (ps5debug), then hook it to add the HMD's yaw/pitch
@@ -249,7 +262,8 @@ images at any head angle, scale feels true in first person).
 ## 7. Risks and open questions
 
 - **The game's real FOV:** resolved (step 2): the upscaler input's `+0x48` is the vertical field of view in radians
-  (FSR2's layout: `+0x40` near, `+0x44` far, `+0x48` FOV); 1.688 in first person, 0.57 / 1.17 seen elsewhere.
+  (FSR2's layout: `+0x38` frame time in ms, `+0x40` near, `+0x44` far, `+0x48` FOV); 1.688 in first person, 0.57 /
+  1.17 seen elsewhere.
 - **Hmd2 + the game's own VideoOut:** VR mode alongside the game's bus-0 flips is how HLA hosts it, but untested
   with this game; it could change bus 0's timing (FG's pacing reads it).
 - **Hmd2's queue** wedged in HLA when flipped before VR-port vblanks; the order in §3 follows HLA's fix.
