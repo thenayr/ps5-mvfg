@@ -1,9 +1,10 @@
 # GTA VI in the PSVR2, in 3D (design, 2026-11-30)
 
-Status: **design; step 0 probes done (2026-11-30).** Nothing is built yet.
-- The headset path inside the game is proven up to `sceHmd2Open`: the 2026-11-29 attempt, `gta6-dump/vr/HANDOFF.md`
-  in the patch-system repo, and the `ps5-pro` skill. Step 0 re-proved it with FG running (§6).
-- That attempt's blocker, GPU memory, is gone (§2). No blocker found for step 1.
+Status: **step 1 done (2026-11-30): the game shows in the headset as a flat window fixed in the room**, both eyes
+the same image, 120 Hz, colours and picture right, FG on the TV unchanged. Steps 2–3 are design.
+- The headset path is `native/m3b3/vr.inc` (§6 step 1), after the 2026-11-29 attempt (`gta6-dump/vr/HANDOFF.md` in
+  the patch-system repo) and step 0's probes (§2).
+- That attempt's blocker, GPU memory, is gone (§2).
 
 ## 1. Goal
 
@@ -53,9 +54,9 @@ flowchart LR
   P --> H[Hmd2 reprojection → headset]
 ```
 
-- **Memory:** the VR runtime's buffers and the eye textures are ordinary allocations from the pool (§2).
-  - The driver's bump allocator hands them out like anything else, so no new allocator is needed.
-  - Taken right after the FG pipelines, they can't race the frame loop.
+- **Memory:** the VR runtime's 129 MiB come from `sceKernelAllocateDirectMemory`/`MapDirectMemory`, as in HLA: with FG
+  running the game leaves 253 MiB free (§2), so FG's pool is not touched. Eye textures (step 2) can come from the
+  pool through the driver's bump allocator.
 - **Initialisation order:** the module's AGC/Vulkan init comes first. Then Hmd2 init/open, tracker and
   reprojection init (HLA's "hosted mode": after the host's AGC init), EnableVrMode, VideoOut bus 32, and waiting
   for VR-port vblanks before the first flip. Hmd2's queue wedges otherwise.
@@ -68,7 +69,10 @@ flowchart LR
   - If Hmd2 still refuses, the appinfo.db edit stays the fallback.
 - **The functions:**
   - Hmd2 / VrTracker2 by module base + 13.60 offset, after a rodata anchor check, as in HLA.
-  - `sceSysmoduleLoadModule` and the user-service call as module imports.
+  - The base: `sceSysmoduleGetModuleHandleInternal(id)` → `sceKernelGetModuleInfo(handle)`, lowest segment. HLA's
+    `sceKernelGetModuleList` sees only the title's own modules here (eboot.bin, libc.prx, one NP prx), and
+    `sceKernelVirtualQuery`'s find-next skips the system libraries (from `0x800000000` it jumps to `0x1000000000`).
+  - `sceSysmoduleLoadModule`, the user-service call and the rest as module imports.
 - **The TV:**
   - The game keeps flipping bus 0, so the TV shows its own 40 fps picture at no cost.
   - In VR mode FG's 4K output for the TV is switched off; the GPU time goes to the eyes instead.
@@ -134,11 +138,18 @@ Yes, and they are what makes it comfortable.
 
 Hmd2 stayed loaded in pid 868 (closed and terminated); VrTracker2 stayed loaded in pid 887.
 
-**1. A flat picture in both eyes.**
-- `vr.inc`: init, bus 32, and the present thread copying FG's current output (or the real frame) into both
-  halves of the eye texture, with SetParam's FOV tangents set to the game's FOV and a fixed render pose.
-- Check: the picture shows in the headset as a fixed window; the console log shows BeginFrame/SubmitFlip at
-  120 Hz with no queue-full stalls; the TV keeps the game.
+**1. A flat picture in both eyes. Done 2026-11-30.**
+- `vr.inc`, idle until the file `/data/gta6-fg-vr` exists (its content: the window's half-width tangent, live; empty
+  = 1.1, 95° wide; `/data/gta6-fg-vr-swaprb` swaps red/blue). Log `/data/gta6-vr.txt`.
+- **Zero copy:** the VR buffers are FG's own 4 TV buffers. Each one is registered on bus 32 as a type-`0x10` layer
+  whose two eye descriptors are the same tiled T# (ps5vk's words for a 64KB_R_X RGBA8 colour image:
+  `0x91b00000 | 0xfac` in word 3). The present thread notes which buffer the TV just got (`vr_shown`), and the VR
+  thread flips that one every VR frame. Render pose identity, tangents `{t, t, t·9/16, t·9/16}` for both eyes.
+- Result: init → open (handle `0xe030000`) → tracker (32 MiB) → reprojection (1 + 96 MiB) → bus 32 → VR-port
+  vblanks after 20 ms; 24,000 frames at ~119.5 Hz with no BeginFrame failures, queue-full waits or failed submits.
+  `EnableVrMode` answers `0x80290019` and `ConfigureOutput` `0x8029001e`, and the output works anyway.
+- Window size: 0.6 (62°) looked small; 1.1 (95°) is the default; 1.4 (109°) looked no bigger than 1.1.
+- Not done: the TV still gets FG's 4K output (§3); the window has no depth (both eyes identical = at infinity).
 
 **2. Stereo.**
 - Disparity in the scatter per eye (§4), HUD boxes at zero disparity, and a live switch for the baseline

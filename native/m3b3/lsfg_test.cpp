@@ -2143,6 +2143,9 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
 #if G6_MVFG
         mvfg_init(device, allocator); /* motion-vector frame generation (mvfg.inc), off until /data/gta6-fg-mvfg */
 #endif
+#if G6_VR
+        vr_start(); /* the PSVR2 output (vr.inc), idle until /data/gta6-fg-vr */
+#endif
     }
     /* (c) install the per-flip hook. The GOT currently holds the loader payload's one-shot
      * blob hook (it restores only after this returns), so the TRUE original SetFlip comes

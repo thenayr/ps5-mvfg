@@ -99,6 +99,9 @@ static uint64_t g_cmd_ring_switches = 0;
 #if G6_MVFG
 #include "mvfg.inc" /* motion-vector frame generation (item 51), switched live by /data/gta6-fg-mvfg */
 #endif
+#if G6_VR
+#include "vr.inc" /* the picture in the PSVR2 headset (VR-DESIGN.md step 1), switched live by /data/gta6-fg-vr */
+#endif
 
 static int64_t vo_pending(int32_t handle)
 {
@@ -200,6 +203,9 @@ static bool show(int32_t handle, uint32_t b, const void *src, bool gpu_src, int3
     if (rc != 0)
         return false;
     g_buf_last[b] = (int64_t)g_vo_flips;
+#if G6_VR
+    vr_shown(b);
+#endif
     g_vo_flips++;
     return true;
 }
