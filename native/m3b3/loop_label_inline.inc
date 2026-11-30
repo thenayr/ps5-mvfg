@@ -629,11 +629,26 @@ static void present_now(const present_job &j)
     const int32_t h = (int32_t)j.f.handle;
     uint32_t shown = 0;
     const bool capture = __atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0;
+#if G6_VR
+    /* in VR mode the generated frames go to the headset only (vr_enqueue): the TV keeps the game's own flips */
+    const bool to_headset = j.stereo && g_vr_mode_on;
+#endif
     for (uint32_t g = 0; g < j.gens; g++)
     {
         void *out = g_backend->OutputMapped(g, j.target);
         if (!out)
             break;
+#if G6_VR
+        if (to_headset)
+        {
+            shown++;
+            g_submit_ok++;
+            vr_enqueue(vr_eye_index(j.target, g));
+            if (capture)
+                capture_image(out, j.seq, g == 0 ? "gen1of3" : "gen2of3", j.gens, j.target);
+            continue;
+        }
+#endif
         const uint32_t b = take_buffer(h);
         /* a generated frame is worth 2 vblanks of retrying, no more; the output is GPU-written */
         g_submitted++;
@@ -662,7 +677,12 @@ static void present_now(const present_job &j)
         (void)show(h, b, j.real, j.real_gpu, (int32_t)j.f.mode, (int64_t)j.f.arg, 30, &rc);
 #if G6_VR
         if (rc == 0)
-            vr_shown(j.stereo ? vr_eye_index(j.target, 2) : (int32_t)b);
+        {
+            if (to_headset)
+                vr_enqueue(vr_eye_index(j.target, 2));
+            else
+                vr_shown(j.stereo ? vr_eye_index(j.target, 2) : (int32_t)b);
+        }
 #endif
         if (capture)
             capture_image(j.real, j.seq, "real", j.gens, j.target);

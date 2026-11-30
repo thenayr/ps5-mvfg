@@ -345,6 +345,8 @@ static int wait_for_world(pid_t pid, uintptr_t base) {
     return world;
 }
 
+static void av_gate_service(int game_running);
+
 /* one GTA VI launch, from the launch hook to the module load; "gta6-fg: done" ends each launch's log */
 static void one_launch(void) {
     const int m2 = m2inj_main();
@@ -401,9 +403,11 @@ static void one_launch(void) {
     if (r == 0)
         report_inputs(pid, base);
 #endif
-    /* item 62: keep watching while the frame loop starts flipping our buffers */
+    /* item 62: keep watching while the frame loop starts flipping our buffers; the module's PSVR2 thread starts
+     * with the module and asks for the AV service within a second or two */
     for (int i = 0; i < ONE_REG_WATCH_S * 2 && proc_stopped(pid) >= 0; i++) {
         watch_registrations(pid, base, "after the module load");
+        av_gate_service(1);
         sleep_ms(500);
     }
     {
@@ -416,8 +420,137 @@ static void one_launch(void) {
 #endif
 }
 
+/* The PSVR2 gate (VR-DESIGN.md §6 step 1, "Gate B"): SceSysAvControl.elf (image at VA 0x400000) decides which
+ * process may take the headset. EnableVrMode asks it for layout 0 and, for a title whose TV output is not the
+ * default format (GTA: 4K HDR 120 Hz), the state test at 0x4173fa falls through into "hdmi output is not default
+ * format" (0x802a000b, which VideoOut reports as 0x80290019). The route that returns 0 is the "set 2port request"
+ * branch, so the test becomes a jump to it. The other two sites are Ghost-VR's for this service on 13.60
+ * (ps4/payload/main.c): the PS VR1 flag gate and checkVideoModeForChangeOutput. The module inside the game has no
+ * kernel runtime, so it asks here with AV_REQ ("1" = ours, anything else = its own bytes) and reads AV_ACK
+ * ("1" / "0" = done as asked, "x" = refused). The service is found by name each time; nothing on disk changes. */
+#define AV_REQ "/data/gta6-fg-vr-av"
+#define AV_ACK "/data/gta6-fg-vr-av-ok"
+static const struct {
+    uint64_t va;
+    uint8_t len, orig[14], patch[14];
+} g_av_sites[] = {
+    {0x41739b, 6, {0x0f, 0x84, 0xfd, 0x00, 0x00, 0x00}, {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00}},
+    {0x431ed8, 7, {0x4c, 0x89, 0xe7, 0x4c, 0x89, 0xfe, 0xe8}, {0x31, 0xc0, 0xe9, 0x85, 0x00, 0x00, 0x00}},
+    {0x4173fa, 14, {0x0f, 0xb6, 0x45, 0xc4, 0x24, 0xfd, 0x3c, 0x01, 0x0f, 0x85, 0x09, 0x02, 0x00, 0x00},
+                        {0xe9, 0x12, 0x02, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90}},
+};
+static uint64_t g_av_dmap, g_av_cr3;
+static int g_av_state = -1; /* what the service holds: 0 its own bytes, 1 ours, -1 not looked */
+
+static pid_t av_pid(void) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+    size_t sz = 0;
+    if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0)
+        return -1;
+    sz += sz / 4;
+    uint8_t *buf = malloc(sz);
+    if (!buf)
+        return -1;
+    pid_t found = -1;
+    if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0)
+        for (uint8_t *p = buf; p < buf + sz;) {
+            const struct kinfo_proc *ki = (const struct kinfo_proc *)p;
+            if (ki->ki_structsize <= 0)
+                break;
+            p += ki->ki_structsize;
+            if (strcmp(ki->ki_comm, "SceSysAvControl.elf") == 0) {
+                found = ki->ki_pid;
+                break;
+            }
+        }
+    free(buf);
+    return found;
+}
+
+/* the service's page tables, read through the kernel's direct map of physical memory */
+static int av_rw(uint64_t va, uint8_t *buf, uint64_t len, int write) {
+    uint64_t e = g_av_cr3;
+    for (int shift = 39; shift >= 12; shift -= 9) {
+        const uint64_t idx = (va >> shift) & 511;
+        if (kernel_copyout((intptr_t)(g_av_dmap + (e & PG_FRAME) + idx * 8), &e, 8))
+            return -1;
+        if (!(e & PG_V))
+            return -1;
+        if ((e & PG_PS) || shift == 12) {
+            const uint64_t size = 1ull << shift;
+            const uint64_t pa = (e & PG_FRAME & ~(size - 1)) | (va & (size - 1));
+            if (size - (va & (size - 1)) < len)
+                return -1;
+            return write ? kernel_copyin(buf, (intptr_t)(g_av_dmap + pa), len)
+                         : kernel_copyout((intptr_t)(g_av_dmap + pa), buf, len);
+        }
+    }
+    return -1;
+}
+
+/* 0 when every site holds our bytes (patch) or the service's own. Every site must hold one of the two before
+ * any is written. */
+static int av_set(int patch) {
+    const pid_t pid = av_pid();
+    const intptr_t proc = pid > 0 ? kernel_get_proc(pid) : 0;
+    uint64_t vmspace = 0, pml4u = 0, cr3 = 0;
+    if (!proc || kernel_copyout(proc + KERNEL_OFFSET_PROC_P_VMSPACE, &vmspace, 8) ||
+        kernel_copyout(vmspace + KERNEL_OFFSET_VMSPACE_VM_PMAP + 0x20, &pml4u, 8) ||
+        kernel_copyout(vmspace + KERNEL_OFFSET_VMSPACE_VM_PMAP + 0x28, &cr3, 8) || !pml4u || !cr3)
+        return -1;
+    g_av_dmap = pml4u - cr3;
+    g_av_cr3 = cr3;
+    for (size_t i = 0; i < 3; i++) { /* look before leaping */
+        uint8_t cur[14];
+        const uint8_t *mine = g_av_sites[i].patch, *own = g_av_sites[i].orig;
+        if (av_rw(g_av_sites[i].va, cur, g_av_sites[i].len, 0) != 0 ||
+            (memcmp(cur, own, g_av_sites[i].len) != 0 && memcmp(cur, mine, g_av_sites[i].len) != 0))
+            return -1;
+    }
+    for (size_t i = 0; i < 3; i++) {
+        uint8_t bytes[14], cur[14];
+        const uint8_t *want = patch ? g_av_sites[i].patch : g_av_sites[i].orig;
+        memcpy(bytes, want, g_av_sites[i].len);
+        if (av_rw(g_av_sites[i].va, bytes, g_av_sites[i].len, 1) != 0 || av_rw(g_av_sites[i].va, cur, g_av_sites[i].len, 0) != 0 ||
+            memcmp(cur, want, g_av_sites[i].len) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static void av_ack(char c) {
+    const int fd = open(AV_ACK, O_WRONLY | O_CREAT | O_TRUNC, 0777);
+    if (fd >= 0) {
+        (void)!write(fd, &c, 1);
+        close(fd);
+    }
+}
+
+/* the game running: serve AV_REQ; not running: the service gets its bytes back */
+static void av_gate_service(int game_running) {
+    int want = 0;
+    if (game_running) {
+        const int fd = open(AV_REQ, O_RDONLY);
+        if (fd >= 0) {
+            char c = 0;
+            if (read(fd, &c, 1) == 1 && c == '1')
+                want = 1;
+            close(fd);
+        }
+    }
+    if (!game_running)
+        (void)unlink(AV_REQ); /* a request from a session that is over may not patch the service */
+    if (want == g_av_state || (!want && g_av_state == 0))
+        return; /* nothing asked and nothing of ours in the service (a first look still puts its bytes back) */
+    const int rc = av_set(want);
+    g_av_state = rc == 0 ? want : -1;
+    av_ack(rc == 0 ? (want ? '1' : '0') : 'x');
+    out("gta6-fg: PSVR2 gate (SceSysAvControl) %s -> %s\n", want ? "patched" : "restored", rc == 0 ? "ok" : "FAILED");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN); /* a dropped 9021 client must not kill us: we outlive it */
+    (void)unlink(AV_REQ); /* no request from an earlier loader's session */
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
@@ -442,8 +575,11 @@ int main(void) {
                 printf("gta6-fg: GTA VI is running; frame generation is set up from its next launch\n");
                 fflush(stdout);
             }
-            while (find_game() > 0)
+            while (find_game() > 0) {
+                av_gate_service(1); /* the module's PSVR2 gate requests while the game runs */
                 sleep_ms(250);
+            }
+            av_gate_service(0); /* the game is gone: SceSysAvControl gets its bytes back */
         }
         (void)unlink(LOG_PATH);
         g_reg_seen = 0;

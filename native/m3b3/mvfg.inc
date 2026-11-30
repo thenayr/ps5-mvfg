@@ -98,10 +98,11 @@ static VkImageView g_fg_lvl[2][FG_LEVELS + 1] = {};
 static uint32_t g_fg_lvl_w[FG_LEVELS + 1], g_fg_lvl_h[FG_LEVELS + 1];
 static VkBuffer g_fg_snap = VK_NULL_HANDLE, g_fg_keys = VK_NULL_HANDLE, g_fg_tags = VK_NULL_HANDLE;
 static VkSampler g_fg_sampler = VK_NULL_HANDLE;
-/* the last recorded block's frame count and render size / near plane (vr.inc's eye pairs, recorded after it) */
+/* the last recorded block's frame count, render size, near plane and vertical field of view (radians: the upscaler's
+ * input +0x48, FSR2's cameraFovAngleVertical; 0 if implausible) for vr.inc's eye pairs, recorded after it */
 static uint64_t g_fg_block_count = 0;
 static uint32_t g_fg_block_rw = FG_RW, g_fg_block_rh = FG_RH;
-static float g_fg_block_near = 0.05f;
+static float g_fg_block_near = 0.05f, g_fg_block_vfov = 0.0f;
 
 static VkImageView fg_image(VkDevice device, VmaAllocator allocator, uint32_t w, uint32_t h)
 {
@@ -511,6 +512,12 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     g_fg_block_rw = rw;
     g_fg_block_rh = rh;
     g_fg_block_near = near_z;
+    {
+        const uint32_t vb = (uint32_t)(in[9] & 0xffffffffu);
+        float vfov = 0.0f;
+        memcpy(&vfov, &vb, sizeof(vfov));
+        g_fg_block_vfov = vfov > 0.1f && vfov < 3.0f ? vfov : 0.0f;
+    }
     /* did the game run its upscaler (new motion) since the last block? */
     const uint64_t calls = g_mv_calls;
     const uint64_t new_calls = calls - g_fg_calls_seen;
