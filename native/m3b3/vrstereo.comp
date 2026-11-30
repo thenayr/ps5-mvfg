@@ -1,0 +1,71 @@
+#version 450
+// vrstereo.comp - the PSVR2 eye pair from one 4K frame and its depth (VR-DESIGN.md step 2; vr.inc records it in the
+// motion-vector generator's block, after its resolves). gen_vrstereo_spv_h.sh -> vrstereo_spv.h.
+//
+// Output: one side-by-side texture, 3840x2160 RGBA8 words, linear (left eye x < 1920, right eye x >= 1920; each eye
+// 1920x2160 over the whole 3840x2160 frame), at slot pc.slot of the eye buffer. Parallel cameras: a point at depth z
+// moves by d = k / z eye pixels between the eyes (k = the eye's focal length in pixels x the baseline), half each way,
+// so infinity stays put. Backward warp: an eye pixel e shows the frame at m with m = e -+ d(m) / 2 (left -, right +),
+// solved by fixed-point iteration on the depth at m. The minimap / compass boxes, while up, stay at zero disparity.
+// Depth is reversed-Z (metres = near / d, 0 = sky) at render resolution: the generator's level 0 at time t (holes
+// filled from the background) for a generated frame, its dilated snapshot of the real frame for the real one.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint EYE_W = 1920u, TEX_W = 3840u, TEX_H = 2160u, SLOT_WORDS = TEX_W * TEX_H;
+
+layout(push_constant) uniform PC
+{
+    uint seq;     // the block (HUD answer freshness)
+    uint slot;    // which eye texture of the buffer
+    uint rw, rh;  // active render size (the depth's)
+    float sx, sy; // 4K px per render px
+    float near_z; // metres
+    float k;      // eye px x metres: disparity = k / z
+    float cap;    // largest disparity, eye px
+    uint flags;   // bit 0: 10-bit display words (no filtering); bit 1: HUD boxes on
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D src;                 // the frame, 3840x2176 tiled
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D dep; // .z = reversed-Z depth, .w = valid
+layout(std430, set = 0, binding = 2) writeonly buffer Eye { uint w[]; } eye;
+layout(std430, set = 0, binding = 3) readonly buffer Tags { uint tag[4]; } tags;
+
+const uint HUD_MAP = 1u, HUD_COMPASS = 2u;
+bool on_minimap(vec2 q) { return distance(q, clamp(q, vec2(94.0, 1797.0), vec2(638.0, 2075.0))) <= 32.5; }
+bool on_compass(vec2 q) { return q.x >= 1320.0 && q.x < 2520.0 && q.y >= 30.0 && q.y < 170.0; }
+
+// disparity in eye pixels of the frame at 4K position q
+float disparity(vec2 q)
+{
+    const ivec2 r = clamp(ivec2(q / vec2(pc.sx, pc.sy)), ivec2(0), ivec2(int(pc.rw) - 1, int(pc.rh) - 1));
+    const vec4 v = imageLoad(dep, r);
+    if (v.w < 0.5 || v.z <= 0.0)
+        return 0.0;
+    return min(pc.k * v.z / pc.near_z, pc.cap); // k / z, z = near / d
+}
+
+void main()
+{
+    const uvec2 o = gl_GlobalInvocationID.xy;
+    if (o.x >= TEX_W || o.y >= TEX_H)
+        return;
+    const bool left = o.x < EYE_W;
+    const float s = left ? -1.0 : 1.0;
+    const float ex = float(left ? o.x : o.x - EYE_W) + 0.5; // eye px
+    const float y = float(o.y) + 0.5;                        // 4K rows = eye rows
+    const uint hud = tags.tag[3];
+    const bool fresh = (pc.flags & 2u) != 0u && (hud >> 2) == (pc.seq & 0x3fffffffu);
+    const vec2 q0 = vec2(ex * 2.0, y);
+    float m = ex;
+    if (!(fresh && (((hud & HUD_MAP) != 0u && on_minimap(q0)) || ((hud & HUD_COMPASS) != 0u && on_compass(q0)))))
+        for (int i = 0; i < 4; ++i)
+            m = ex + s * 0.5 * disparity(vec2(m * 2.0, y));
+    const vec2 q = vec2(m * 2.0, y);
+    vec4 c;
+    if ((pc.flags & 1u) != 0u)
+        c = texelFetch(src, clamp(ivec2(q), ivec2(0), ivec2(int(TEX_W) - 1, int(TEX_H) - 1)), 0);
+    else
+        c = textureLod(src, q / vec2(textureSize(src, 0)), 0.0);
+    eye.w[pc.slot * SLOT_WORDS + o.y * TEX_W + o.x] = packUnorm4x8(c);
+}

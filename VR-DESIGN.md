@@ -1,7 +1,8 @@
 # GTA VI in the PSVR2, in 3D (design, 2026-11-30)
 
-Status: **step 1 done (2026-11-30): the game shows in the headset as a flat window fixed in the room**, both eyes
-the same image, 120 Hz, colours and picture right, FG on the TV unchanged. Steps 2–3 are design.
+Status (corrected 2026-11-30): **nothing of ours reaches the headset yet.** Steps 1–2 run and submit frames without
+errors, but the headset shows the system's Cinematic Mode: the VR display layout is refused (§6 step 1, "Gate B").
+Step 2's stereo pass is written and runs, unseen.
 - The headset path is `native/m3b3/vr.inc` (§6 step 1), after the 2026-11-29 attempt (`gta6-dump/vr/HANDOFF.md` in
   the patch-system repo) and step 0's probes (§2).
 - That attempt's blocker, GPU memory, is gone (§2).
@@ -138,24 +139,40 @@ Yes, and they are what makes it comfortable.
 
 Hmd2 stayed loaded in pid 868 (closed and terminated); VrTracker2 stayed loaded in pid 887.
 
-**1. A flat picture in both eyes. Done 2026-11-30.**
+**1. A flat picture in both eyes. Code done; NOT displayed (Gate B, below).**
 - `vr.inc`, idle until the file `/data/gta6-fg-vr` exists (its content: the window's half-width tangent, live; empty
   = 1.1, 95° wide; `/data/gta6-fg-vr-swaprb` swaps red/blue). Log `/data/gta6-vr.txt`.
 - **Zero copy:** the VR buffers are FG's own 4 TV buffers. Each one is registered on bus 32 as a type-`0x10` layer
   whose two eye descriptors are the same tiled T# (ps5vk's words for a 64KB_R_X RGBA8 colour image:
   `0x91b00000 | 0xfac` in word 3). The present thread notes which buffer the TV just got (`vr_shown`), and the VR
   thread flips that one every VR frame. Render pose identity, tangents `{t, t, t·9/16, t·9/16}` for both eyes.
-- Result: init → open (handle `0xe030000`) → tracker (32 MiB) → reprojection (1 + 96 MiB) → bus 32 → VR-port
-  vblanks after 20 ms; 24,000 frames at ~119.5 Hz with no BeginFrame failures, queue-full waits or failed submits.
-  `EnableVrMode` answers `0x80290019` and `ConfigureOutput` `0x8029001e`, and the output works anyway.
-- Window size: 0.6 (62°) looked small; 1.1 (95°) is the default; 1.4 (109°) looked no bigger than 1.1.
-- Not done: the TV still gets FG's 4K output (§3); the window has no depth (both eyes identical = at infinity).
+- Log: init → open → tracker (32 MiB) → reprojection (1 + 96 MiB) → bus 32 → VR-port vblanks after 20 ms; 24,000
+  frames at ~119.5 Hz with no BeginFrame failures, queue-full waits or failed submits.
+- **What the headset showed was Cinematic Mode, not this output.** Proof: shrinking the window to 0.3 (33°) live
+  changed nothing, and the PS menu opened inside the same screen. The earlier "1.4 looked no bigger" was the same thing.
+- **Gate B, the VR display layout.** `EnableVrMode` (`+0x21f00` → `+0x16120`) calls `sceVideoOutGetPipelineStatus`,
+  then `sceVideoOutConfigureLayout(2 | is120, 0, 0, 0)`. That goes through libSceVideoOut `+0x17380` →
+  libSceAvSetting `+0x7200` (`(id 0, is90)`, an IPC to the AV-settings service), which answers `0x802a000b`.
+  VideoOut maps that to `0x80290019`. Hmd2 returns before entering VR mode, so `DisableVrMode` later answers
+  `0x8a72001b`.
+  - VideoOut's own gate passes: its param.json flag (`+0x358d4` = 0x400, the VR-app bit) is set. When that flag is
+    0, the error is `0x8029001e` "Param.json blocked output configuration".
+  - Layout ids at the AV service: 1 = normal (`DisableVrMode` sends it), 0 = VR. `ConfigureLayout` 0x80–0x83 map to
+    ids 2/0x81/0x80/3.
+  - **`ConfigureLayout(3)` by `PROC_CALL` succeeded once** (rc 0; the headset went black: VR layout on, Hmd2 not in
+    VR mode). Every later try fails, from our VR thread and by hand, after `ConfigureLayout(1)`, with the headset on
+    or off. Not yet known what differed.
+  - Open: the service's policy for `0x802a000b` (it runs in another process); what HLA's hosts have that GTA lacks.
+- Window size: unmeasured (everything seen so far was Cinematic Mode).
 
-**2. Stereo.**
-- Disparity in the scatter per eye (§4), HUD boxes at zero disparity, and a live switch for the baseline
-  (`/data/gta6-fg-vr-ipd`, like the other `/data/gta6-fg-*` switches).
-- Check: depth is visible and correct (near objects in front); no eye swap; holes filled; GPU time per real frame
-  logged against today's FG.
+**2. Stereo. Code written 2026-11-30 (uncommitted); blocked on Gate B.**
+- `vrstereo.comp` (backward disparity warp, per eye, from mvfg's per-time depth) writes side-by-side 3840×2160 eye
+  pairs into 6 extra VR buffers (4..9), in mvfg's inline block; HUD boxes at zero disparity; baseline
+  `/data/gta6-fg-vr-ipd` (mm, default 63, 0 = flat).
+- Console run: "stereo: pass + 189 MiB eye buffer … ready", 10 buffers registered, ~92% of headset frames were pairs,
+  no GPU faults, FG unaffected. Not seen in the headset (Gate B).
+- Check once Gate B is open: depth is visible and correct (near objects in front); no eye swap; holes filled; GPU
+  time per real frame logged against today's FG.
 
 **3. Head tracking (optional).**
 - Find the game camera's rotation with a hardware watchpoint (ps5debug), then hook it to add the HMD's yaw/pitch

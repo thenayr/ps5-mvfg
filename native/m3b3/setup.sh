@@ -75,9 +75,9 @@ fi
 if [ "$G6_MVFG" = 1 ]; then
   python3 "$M3/patch_lsfg_mvfg.py"
 fi
-# 2b9. G6_VR (default on with G6_MULTIGEN=1 G6_INLINE=1): the PSVR2 output (vr.inc, VR-DESIGN.md), idle until
-#      /data/gta6-fg-vr exists
-if [ "$G6_MULTIGEN" = 1 ] && [ "$G6_INLINE" = 1 ]; then G6_VR=${G6_VR:-1}; else G6_VR=0; fi
+# 2b9. G6_VR (default on with G6_MVFG=1, which needs the inline 40->120 loop): the PSVR2 output (vr.inc + its eye-pair
+#      pass vrstereo.comp, VR-DESIGN.md), idle until /data/gta6-fg-vr exists
+if [ "$G6_MVFG" = 1 ]; then G6_VR=${G6_VR:-1}; else G6_VR=0; fi
 # 2c. A/B (G6_FRAMES_DEVICE_LOCAL=1): the frame images go back to device-local, as PS5SX2 has them
 if [ "${G6_FRAMES_DEVICE_LOCAL:-0}" = 1 ]; then
   python3 "$M3/patch_lsfg_frames_devlocal.py"
@@ -113,6 +113,7 @@ echo "#define G6_VR $G6_VR" >> /tmp/g6_build_config.h
 cp "$M3/mvfg.inc" /tmp/mvfg.inc           # motion-vector frame generation (included only with G6_MVFG=1)
 cp "$M3/mvfg_spv.h" /tmp/mvfg_spv.h       # its passes (gen_mvfg_spv_h.sh from mvfg.comp)
 cp "$M3/vr.inc" /tmp/vr.inc               # the PSVR2 output (included only with G6_VR=1)
+cp "$M3/vrstereo_spv.h" /tmp/vrstereo_spv.h # its eye-pair pass (gen_vrstereo_spv_h.sh from vrstereo.comp)
 cp "$M3/mvview.inc" /tmp/mvview.inc       # the motion-vector view (included only with G6_MVVIEW=1)
 cp "$M3/mvcalib.inc" /tmp/mvcalib.inc     # its phase-1 calibration capture (included by mvview.inc)
 cp "$M3/mvview_spv.h" /tmp/mvview_spv.h   # its shader (gen_mvview_spv_h.sh from mvview.comp)

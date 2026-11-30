@@ -2144,6 +2144,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
         mvfg_init(device, allocator); /* motion-vector frame generation (mvfg.inc), off until /data/gta6-fg-mvfg */
 #endif
 #if G6_VR
+        vr_stereo_init(device, allocator); /* step 2's eye pairs (vr.inc), from mvfg's images */
         vr_start(); /* the PSVR2 output (vr.inc), idle until /data/gta6-fg-vr */
 #endif
     }

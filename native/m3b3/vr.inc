@@ -1,5 +1,5 @@
-/* vr.inc - the picture in the PSVR2 headset (VR-DESIGN.md step 1: a flat window, the same image in both eyes).
- * Included by loop_label_inline.inc with G6_VR=1; idle until /data/gta6-fg-vr exists.
+/* vr.inc - the picture in the PSVR2 headset (VR-DESIGN.md steps 1 and 2: a window fixed in the room, in 3D from the
+ * game's depth). Included by loop_label_inline.inc with G6_VR=1; idle until /data/gta6-fg-vr exists.
  *
  * The headset path is HLA-PSVR2's (GPL-3.0, ps5xr/runtime/src/psvr2.c) as ported in gta6-dump/vr/vrpresent.c:
  *   load libSceHmd2 (sysmodule 0x12a) + libSceVrTracker2 (0x12b), bind their 13.60 exports by module base + offset
@@ -8,16 +8,20 @@
  *   VideoOut bus 32 with one type-0x10 layer per buffer -> wait for VR-port vblanks -> per frame BeginFrame ->
  *   SetParam (FOV tangents, render pose, predicted display time) -> SubmitFlip.
  *
- * Zero copy: the VR buffers are OUR 4 registered TV buffers (g_our_bufs, 3840x2176 RGBA8 in 64KB_R_X tiles). Each
- * layer's two eye descriptors are the same tiled T# (the words ps5vk writes for a tiled colour image), so both eyes
- * sample the frame the TV was just given (vr_shown, called by show()). Hmd2's reprojection keeps that window fixed in
- * the room: the render pose is identity and the tangents give a 16:9 window, half-width tangent from the flag file
- * (a number, e.g. 0.85; empty = VR_TAN_DEFAULT), re-read live. Console-tested 2026-11-30: picture, colours and
- * 120 Hz pacing right; EnableVrMode answers 0x80290019 and ConfigureOutput 0x8029001e, and the output works anyway.
+ * Step 1, zero copy: VR buffers 0..3 are OUR 4 registered TV buffers (g_our_bufs, 3840x2176 RGBA8 in 64KB_R_X tiles);
+ * each layer's two eye descriptors are the same tiled T# (the words ps5vk writes for a tiled colour image), so both
+ * eyes sample the frame the TV was just given. Hmd2's reprojection keeps that window fixed in the room: the render
+ * pose is identity and the tangents give a 16:9 window, half-width tangent from the flag file (a number, e.g. 0.85;
+ * empty = VR_TAN_DEFAULT), re-read live. Console 2026-11-30: frames submit cleanly at 120 Hz but are NOT displayed:
+ * EnableVrMode answers 0x80290019 (the AV-settings service refuses the VR display layout, VR-DESIGN.md §6 step 1
+ * "Gate B"), so the headset stays in Cinematic Mode.
+ * Step 2: VR buffers 4..9 are eye pairs (side by side, linear) that vrstereo.comp writes in the generator's block from
+ * each 4K frame and its depth (vr_record); the present thread names which buffer holds the frame it just showed
+ * (vr_shown): the pair when the block wrote one, else the TV buffer.
  *
- * Live switches: /data/gta6-fg-vr (file: on; its content = the window's half-width tangent), /data/gta6-fg-vr-swaprb
- * (red/blue swapped in the eye descriptors; read when the output starts, so toggle the VR flag to apply).
- * Log: /data/gta6-vr.txt. */
+ * Live switches: /data/gta6-fg-vr (file: on; its content = the window's half-width tangent), /data/gta6-fg-vr-ipd
+ * (the eye baseline in mm, default 63; 0 = flat), /data/gta6-fg-vr-swaprb (red/blue swapped in the eye descriptors;
+ * read when the output starts, so toggle the VR flag to apply). Log: /data/gta6-vr.txt. */
 
 #include <math.h>
 #include <stdlib.h>
@@ -28,6 +32,9 @@ extern "C" int32_t sceKernelAllocateDirectMemory(int64_t, int64_t, size_t, size_
 extern "C" int32_t sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, size_t);
 #define VR_FLAG "/data/gta6-fg-vr"
 #define VR_SWAPRB_FLAG "/data/gta6-fg-vr-swaprb"
+#define VR_IPD_FLAG "/data/gta6-fg-vr-ipd" /* the eye baseline in mm, live; 0 = flat */
+#define VR_IPD_DEFAULT 63.0f
+#define VR_DISPARITY_CAP 96.0f /* eye px (~4.6 degrees at 95 wide): nearer than ~0.6 m reads as 0.6 m */
 #define VR_LOG "/data/gta6-vr.txt"
 #define VR_TAN_DEFAULT 1.1f /* 95 degrees wide: the owner's pick (0.6 looked small; 1.4 looked no bigger) */
 #define VR_MODE_120HZ UINT64_C(0x2000f)
@@ -36,6 +43,10 @@ extern "C" int32_t sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, 
 #define VO_BUSY ((int32_t)0x80290009)
 #define VR_FRAME_W 3840u
 #define VR_FRAME_H 2160u
+#define VR_EYE_BASE 4 /* VR buffers 0..3: our TV buffers; 4..9: the eye pairs */
+#define VR_EYES 6
+#define VR_NBUF (VR_EYE_BASE + VR_EYES)
+#define VR_EYE_BYTES ((size_t)VR_FRAME_W * VR_FRAME_H * 4u)
 
 extern "C" int32_t sceSysmoduleLoadModule(uint16_t id);
 extern "C" int32_t sceUserServiceGetForegroundUser(int32_t *user);
@@ -124,30 +135,189 @@ enum
     VR_FAILED = 2 /* a step after the allocations failed: off for this session */
 };
 static int g_vr_state = VR_IDLE;
-static bool g_vr_output = false; /* VR mode + bus 32 running */
+static volatile bool g_vr_output = false; /* VR mode + bus 32 running (read by the worker: stereo or not) */
 static int32_t g_vr_vh = -1;
-static volatile int32_t g_vr_latest = -1; /* our buffer (0..3) the TV was last given */
+/* the VR buffer to show: 0..3 our TV buffers (one frame in both eyes), VR_EYE_BASE.. the eye pairs (step 2) */
+static volatile int32_t g_vr_latest = -1;
 static volatile float g_vr_tan = VR_TAN_DEFAULT;
+static volatile float g_vr_ipd_mm = VR_IPD_DEFAULT; /* the eye baseline; 0 = flat (both eyes the TV's frame) */
 static uint64_t g_vr_frames = 0, g_vr_ok = 0, g_vr_begin_fails = 0, g_vr_queue_full = 0, g_vr_submit_fails = 0;
-static uint64_t g_vr_no_frame = 0, g_vr_device_restarts = 0, g_vr_starts = 0;
+static uint64_t g_vr_no_frame = 0, g_vr_device_restarts = 0, g_vr_starts = 0, g_vr_stereo_frames = 0;
 static int32_t g_vr_last_begin_rc = 0, g_vr_last_submit_rc = 0, g_vr_last_param_rc = 0;
 /* the registration: one layer set per buffer; kept for as long as it is registered */
-static uint8_t g_vr_layer[4][0x130];
+static uint8_t g_vr_layer[VR_NBUF][0x130];
 static struct
 {
     void *layers;
     uint32_t count, pad;
-} g_vr_sets[4];
+} g_vr_sets[VR_NBUF];
 static struct
 {
     void *data, *metadata, *reserved0, *reserved1;
-} g_vr_bufs[4];
+} g_vr_bufs[VR_NBUF];
 static uint8_t g_vr_attr[80];
 
-/* the present thread, after VideoOut took our buffer b for the TV */
-static inline void vr_shown(uint32_t b)
+/* ---- step 2: the eye pairs (vrstereo.comp), written in the generator's block ----
+ * VR_EYES side-by-side 3840x2160 RGBA8 textures in one host-visible buffer (its mapping is its GPU address): per
+ * output set (the block's target), gen 1, gen 2 and the real frame. */
+#include "vrstereo_spv.h"
+struct vr_stereo_push
 {
-    __atomic_store_n(&g_vr_latest, (int32_t)b, __ATOMIC_RELEASE);
+    uint32_t seq, slot, rw, rh;
+    float sx, sy, near_z, k, cap;
+    uint32_t flags;
+};
+static VkPipeline g_vr_st_pipe = VK_NULL_HANDLE;
+static VkPipelineLayout g_vr_st_layout = VK_NULL_HANDLE;
+static VkDescriptorSetLayout g_vr_st_dsl = VK_NULL_HANDLE;
+static VkDescriptorSet g_vr_st_gen[2][2] = {}; /* [generation][output set] */
+static VkDescriptorSet g_vr_st_real[3] = {};   /* [frame count % 3] */
+static uint8_t *g_vr_eye = nullptr;            /* the buffer's mapping = its GPU address */
+static uint64_t g_vr_stereo_blocks = 0;
+static inline int32_t vr_eye_index(uint32_t target, uint32_t kind) /* kind: 0, 1 = gen, 2 = real */
+{
+    return (int32_t)(VR_EYE_BASE + (target & 1u) * 3u + kind);
+}
+
+/* the present thread, after VideoOut took a frame for the TV: the VR buffer that holds it (vr_eye_index, or the TV
+ * buffer) */
+static inline void vr_shown(int32_t b)
+{
+    __atomic_store_n(&g_vr_latest, b, __ATOMIC_RELEASE);
+}
+
+/* the eye-pair pass, its buffer and its descriptor sets (after mvfg_init: it reads the generator's images) */
+static void vr_stereo_init(VkDevice device, VmaAllocator allocator)
+{
+    if (!g_fg_ready)
+    {
+        flog(VR_LOG, "stereo: needs the motion-vector generator (not ready): flat only\n");
+        return;
+    }
+    const VkDescriptorType CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                           SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    const VkDescriptorType types[4] = {CS, ST, SB, SB};
+    VkDescriptorSetLayoutBinding b[4] = {};
+    for (uint32_t i = 0; i < 4; i++)
+    {
+        b[i].binding = i;
+        b[i].descriptorType = types[i];
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 4;
+    lci.pBindings = b;
+    VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(vr_stereo_push)};
+    VkPipelineLayoutCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pci.setLayoutCount = 1;
+    pci.pSetLayouts = &g_vr_st_dsl;
+    pci.pushConstantRangeCount = 1;
+    pci.pPushConstantRanges = &range;
+    VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = g_vrstereo_spv_words * 4u;
+    smi.pCode = g_vrstereo_spv;
+    VkShaderModule module = VK_NULL_HANDLE;
+    bool ok = vkCreateDescriptorSetLayout(device, &lci, nullptr, &g_vr_st_dsl) == VK_SUCCESS &&
+              vkCreatePipelineLayout(device, &pci, nullptr, &g_vr_st_layout) == VK_SUCCESS &&
+              vkCreateShaderModule(device, &smi, nullptr, &module) == VK_SUCCESS;
+    if (ok)
+    {
+        VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = module;
+        ci.stage.pName = "main";
+        ci.layout = g_vr_st_layout;
+        ok = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &g_vr_st_pipe) == VK_SUCCESS;
+    }
+    /* the eye buffer: one dedicated host-visible allocation, so its mapping (= GPU address) is block aligned */
+    const VkDeviceSize eye_bytes = (VkDeviceSize)VR_EYE_BYTES * VR_EYES;
+    VkBuffer eye = VK_NULL_HANDLE;
+    void *mapped = nullptr;
+    if (ok)
+    {
+        VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = eye_bytes;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        VmaAllocationCreateInfo aci = {};
+        aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+        aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        VmaAllocation alloc = VK_NULL_HANDLE;
+        VmaAllocationInfo info = {};
+        ok = vmaCreateBuffer(allocator, &bci, &aci, &eye, &alloc, &info) == VK_SUCCESS && info.pMappedData &&
+             ((uintptr_t)info.pMappedData & 0xffu) == 0;
+        mapped = info.pMappedData;
+    }
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    if (ok)
+    {
+        VkDescriptorPoolSize ps[3] = {{CS, 7}, {ST, 7}, {SB, 14}};
+        VkDescriptorPoolCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        ci.maxSets = 7;
+        ci.poolSizeCount = 3;
+        ci.pPoolSizes = ps;
+        ok = vkCreateDescriptorPool(device, &ci, nullptr, &pool) == VK_SUCCESS;
+    }
+    auto make_set = [&](VkImageView src, VkImageView depth) {
+        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &g_vr_st_dsl;
+        VkDescriptorSet s = VK_NULL_HANDLE;
+        if (!src || !depth || vkAllocateDescriptorSets(device, &ai, &s) != VK_SUCCESS)
+            return (VkDescriptorSet)VK_NULL_HANDLE;
+        fg_writer w;
+        w.begin(s);
+        w.image(CS, src, g_fg_sampler);
+        w.image(ST, depth);
+        w.buffer(eye, eye_bytes);
+        w.buffer(g_fg_tags, 64);
+        w.commit(device);
+        return s;
+    };
+    for (int g = 0; ok && g < 2; g++)
+        for (int t = 0; ok && t < 2; t++)
+            ok = (g_vr_st_gen[g][t] = make_set(g_backend->OutputView((uint32_t)g, (uint32_t)t), g_fg_lvl[g][0])) != nullptr;
+    for (int r = 0; ok && r < 3; r++)
+        ok = (g_vr_st_real[r] = make_set(g_backend->FrameView((uint64_t)r), g_fg_dil)) != nullptr;
+    if (ok)
+        g_vr_eye = (uint8_t *)mapped;
+    flog(VR_LOG, "stereo: pass + %llu MiB eye buffer at %p + 7 sets -> %s\n", (unsigned long long)(eye_bytes >> 20), mapped,
+         ok ? "ready (eye pairs while VR is on and mvfg runs)" : "FAILED: flat only");
+}
+
+/* the worker, in the generator's block after its resolves (has_gens): the eye pairs of its generated frames and of
+ * the real frame, into output set `target`'s slots. True when recorded. */
+static bool vr_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
+{
+    const float ipd = g_vr_ipd_mm;
+    if (!g_vr_eye || !g_vr_output || !g_fg_on || ipd <= 0.0f)
+        return false;
+    vr_stereo_push pc = {};
+    pc.seq = (uint32_t)seq;
+    pc.rw = g_fg_block_rw;
+    pc.rh = g_fg_block_rh;
+    pc.sx = (float)FG_OW / (float)pc.rw;
+    pc.sy = (float)FG_OH / (float)pc.rh;
+    pc.near_z = g_fg_block_near;
+    /* an eye's focal length in eye pixels (1920 across the window's 2 x tangent) x the baseline in metres */
+    pc.k = (float)(VR_FRAME_W / 4u) / g_vr_tan * (ipd * 0.001f);
+    pc.cap = VR_DISPARITY_CAP;
+    pc.flags = (g_fg_hdr ? 1u : 0u) | (g_fg_hud_mask ? 2u : 0u);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vr_st_pipe);
+    for (uint32_t kind = 0; kind < 3; kind++)
+    {
+        if (kind < 2 && kind >= gens)
+            continue;
+        VkDescriptorSet set = kind < 2 ? g_vr_st_gen[kind][target & 1u] : g_vr_st_real[g_fg_block_count % 3];
+        pc.slot = (uint32_t)(vr_eye_index(target, kind) - VR_EYE_BASE);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vr_st_layout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, g_vr_st_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, VR_FRAME_W / 8u, VR_FRAME_H / 8u, 1);
+    }
+    g_vr_stereo_blocks++;
+    return true;
 }
 
 /* the lowest segment of sysmodule `id`, if it is `file` and the anchor text sits in one of its readable segments */
@@ -316,16 +486,16 @@ static int vr_init(void)
     return prc == 0 ? VR_READY : VR_FAILED;
 }
 
-/* the words ps5vk writes for a tiled RGBA8 colour image (ps5vk_draw.c ps5vk_write_image_descriptor): 2D, SW_MODE 27
- * (64KB_R_X), one level */
-static void vr_tsharp(uint32_t *o, uint64_t gpu, uint32_t w, uint32_t h, bool swap_rb)
+/* the words ps5vk writes for an RGBA8 image (ps5vk_draw.c ps5vk_write_image_descriptor): 2D, one level; tiled = the
+ * colour target's SW_MODE 27 (64KB_R_X), else linear (rows of w texels: w a multiple of 64) */
+static void vr_tsharp(uint32_t *o, uint64_t gpu, uint32_t w, uint32_t h, bool tiled, bool swap_rb)
 {
     memset(o, 0, 32);
     o[0] = (uint32_t)(gpu >> 8);
     o[1] = (56u << 20) | (((w - 1u) & 3u) << 30) | (uint32_t)(gpu >> 40);
     o[2] = ((w - 1u) >> 2) | ((h - 1u) << 14) | 0x80000000u;
     const uint32_t dst_sel = swap_rb ? (6u | (5u << 3) | (4u << 6) | (7u << 9)) : 0x0facu;
-    o[3] = 0x91b00000u | dst_sel;
+    o[3] = (tiled ? 0x91b00000u : 0x90000000u) | dst_sel;
     o[5] = 0x00400000u;
 }
 
@@ -364,22 +534,28 @@ static bool vr_output_start(void)
     memset(g_vr_layer, 0, sizeof(g_vr_layer));
     memset(g_vr_sets, 0, sizeof(g_vr_sets));
     memset(g_vr_bufs, 0, sizeof(g_vr_bufs));
-    for (int b = 0; b < 4; b++)
+    const int nbuf = g_vr_eye ? VR_NBUF : VR_EYE_BASE;
+    for (int b = 0; b < nbuf; b++)
     {
+        const bool eye = b >= VR_EYE_BASE;
+        const uint64_t gpu = eye ? (uint64_t)(uintptr_t)(g_vr_eye + (size_t)(b - VR_EYE_BASE) * VR_EYE_BYTES)
+                                 : g_our_bufs[b];
         *(uint32_t *)g_vr_layer[b] = 0x10;
-        vr_tsharp((uint32_t *)(g_vr_layer[b] + 0x04), g_our_bufs[b], VR_FRAME_W, VR_FRAME_H, swap_rb);
-        vr_tsharp((uint32_t *)(g_vr_layer[b] + 0x24), g_our_bufs[b], VR_FRAME_W, VR_FRAME_H, swap_rb);
+        vr_tsharp((uint32_t *)(g_vr_layer[b] + 0x04), gpu, VR_FRAME_W, VR_FRAME_H, !eye, swap_rb);
+        vr_tsharp((uint32_t *)(g_vr_layer[b] + 0x24), gpu, VR_FRAME_W, VR_FRAME_H, !eye, swap_rb);
         g_vr_sets[b].layers = g_vr_layer[b];
         g_vr_sets[b].count = 1;
         g_vr_bufs[b].data = &g_vr_sets[b];
     }
     memset(g_vr_attr, 0, sizeof(g_vr_attr));
     sceVideoOutSetBufferAttribute2(g_vr_attr, UINT64_C(0x8000000000000000), 0, VR_FRAME_W, VR_FRAME_H, 0, 0, 0);
-    const int32_t rrc = sceVideoOutRegisterBuffers2(vh, 0, 0, g_vr_bufs, 4, g_vr_attr, 0x10, nullptr);
+    const int32_t rrc = sceVideoOutRegisterBuffers2(vh, 0, 0, g_vr_bufs, nbuf, g_vr_attr, 0x10, nullptr);
     const int32_t crc = rrc == 0 ? sceVideoOutConfigureOutput(vh, VR_MODE_120HZ, nullptr, nullptr, 0) : -1;
-    flog(VR_LOG, "output: EnableVrMode 0x%08x, bus 32 handle %d, register 0x%08x configure 0x%08x, buffers %p %p %p %p%s\n",
-         (unsigned)erc, (int)vh, (unsigned)rrc, (unsigned)crc, (void *)g_our_bufs[0], (void *)g_our_bufs[1],
-         (void *)g_our_bufs[2], (void *)g_our_bufs[3], swap_rb ? ", red/blue swapped" : "");
+    flog(VR_LOG,
+         "output: EnableVrMode 0x%08x, bus 32 handle %d, register %d buffers 0x%08x configure 0x%08x, TV buffers %p %p %p "
+         "%p, eye pairs %p%s\n",
+         (unsigned)erc, (int)vh, nbuf, (unsigned)rrc, (unsigned)crc, (void *)g_our_bufs[0], (void *)g_our_bufs[1],
+         (void *)g_our_bufs[2], (void *)g_our_bufs[3], (void *)g_vr_eye, swap_rb ? ", red/blue swapped" : "");
     if (rrc != 0)
     {
         sceVideoOutClose(vh);
@@ -411,7 +587,7 @@ static bool vr_output_start(void)
     return true;
 }
 
-/* one VR frame: the TV's latest buffer in both eyes, a 16:9 window straight ahead */
+/* one VR frame: the latest frame, a 16:9 window straight ahead - the TV's buffer in both eyes, or its eye pair */
 static void vr_frame(uint64_t frame)
 {
     g_vr_frames++;
@@ -441,6 +617,9 @@ static void vr_frame(uint64_t frame)
         disp = sceKernelGetProcessTime() + 20000u;
     const float tw = g_vr_tan, th = tw * (9.0f / 16.0f);
     const float tan_lrud[4] = {tw, tw, th, th};
+    const bool pair = b >= VR_EYE_BASE;
+    const uint32_t ew = pair ? VR_FRAME_W / 2u : VR_FRAME_W; /* one eye's rectangle of the texture */
+    g_vr_stereo_frames += pair;
 
     uint8_t lp[0x148];
     memset(lp, 0, sizeof(lp));
@@ -453,10 +632,11 @@ static void vr_frame(uint64_t frame)
     u[0x18 / 4] = 0x92; /* the sampler (HLA's) */
     u[0x1c / 4] = 0x00fff000;
     u[0x20 / 4] = 0x05500000;
-    u[0x28 / 4] = VR_FRAME_W; /* left eye: the whole frame */
+    u[0x28 / 4] = ew; /* left eye's rectangle at (0, 0) */
     u[0x2c / 4] = VR_FRAME_H;
-    u[0x38 / 4] = VR_FRAME_W; /* right eye: the same rectangle */
+    u[0x38 / 4] = ew; /* right eye's at (ew, 0) for a pair, (0, 0) for one frame */
     u[0x3c / 4] = VR_FRAME_H;
+    u[0x40 / 4] = pair ? ew : 0u;
     memcpy(lp + 0x48, tan_lrud, 16);
     memcpy(lp + 0x58, tan_lrud, 16);
     const float quat_w = 1.0f; /* render pose: origin, identity (pos @0x68, quat xyzw @0x74) */
@@ -464,9 +644,9 @@ static void vr_frame(uint64_t frame)
     *(uint64_t *)(lp + 0x88) = disp;
     *(uint64_t *)(lp + 0x90) = frame;
     u[0x98 / 4] = 100;
-    u[0xa0 / 4] = VR_FRAME_W;
+    u[0xa0 / 4] = ew;
     u[0xa4 / 4] = VR_FRAME_H;
-    u[0xa8 / 4] = VR_FRAME_W;
+    u[0xa8 / 4] = ew;
     u[0xac / 4] = VR_FRAME_H;
     struct
     {
@@ -484,28 +664,42 @@ static void vr_frame(uint64_t frame)
         g_vr_submit_fails++;
 }
 
-/* the flag: exists = on; its content, if a number, is the window's half-width tangent */
-static bool vr_poll_flag(void)
+/* a number from a file: -1 = no file, else its value (`dflt` when empty or out of [lo, hi]) */
+static float vr_read_number(const char *path, float dflt, float lo, float hi)
 {
-    const int fd = open(VR_FLAG, O_RDONLY);
+    const int fd = open(path, O_RDONLY);
     if (fd < 0)
-        return false;
+        return -1.0f;
     char text[32];
     const ssize_t n = read(fd, text, sizeof(text) - 1);
     close(fd);
-    float tan = VR_TAN_DEFAULT;
-    if (n > 0)
-    {
-        text[n] = 0;
-        const float v = strtof(text, nullptr);
-        if (v >= 0.1f && v <= 3.0f)
-            tan = v;
-    }
+    if (n <= 0)
+        return dflt;
+    text[n] = 0;
+    const float v = strtof(text, nullptr);
+    return v >= lo && v <= hi ? v : dflt;
+}
+
+/* the flag: exists = on; its content, if a number, is the window's half-width tangent. The baseline file's, the eye
+ * baseline in mm (0 = flat). */
+static bool vr_poll_flag(void)
+{
+    const float tan = vr_read_number(VR_FLAG, VR_TAN_DEFAULT, 0.1f, 3.0f);
+    if (tan < 0.0f)
+        return false;
     if (tan != g_vr_tan)
     {
         g_vr_tan = tan;
         flog(VR_LOG, "window: half-width tangent %.3f (%.0f degrees wide)\n", (double)tan,
              (double)(2.0f * atanf(tan) * 57.29578f));
+    }
+    float ipd = vr_read_number(VR_IPD_FLAG, VR_IPD_DEFAULT, 0.0f, 1000.0f);
+    if (ipd < 0.0f)
+        ipd = VR_IPD_DEFAULT;
+    if (ipd != g_vr_ipd_mm)
+    {
+        g_vr_ipd_mm = ipd;
+        flog(VR_LOG, "stereo: baseline %.1f mm%s\n", (double)ipd, ipd > 0.0f ? "" : " (flat: the TV's frame in both eyes)");
     }
     return true;
 }
@@ -513,13 +707,14 @@ static bool vr_poll_flag(void)
 static void vr_counters(const char *why)
 {
     flog(VR_LOG,
-         "%s: state %d output %d starts %llu | frames %llu ok %llu begin fails %llu (last 0x%08x) queue full %llu "
-         "no frame %llu submit fails %llu (param 0x%08x flip 0x%08x) | latest %d device restarts %llu\n",
+         "%s: state %d output %d starts %llu | frames %llu ok %llu (eye pairs %llu) begin fails %llu (last 0x%08x) queue "
+         "full %llu no frame %llu submit fails %llu (param 0x%08x flip 0x%08x) | latest %d device restarts %llu | "
+         "stereo blocks %llu\n",
          why, g_vr_state, (int)g_vr_output, (unsigned long long)g_vr_starts, (unsigned long long)g_vr_frames,
-         (unsigned long long)g_vr_ok, (unsigned long long)g_vr_begin_fails, (unsigned)g_vr_last_begin_rc,
-         (unsigned long long)g_vr_queue_full, (unsigned long long)g_vr_no_frame, (unsigned long long)g_vr_submit_fails,
-         (unsigned)g_vr_last_param_rc, (unsigned)g_vr_last_submit_rc, (int)g_vr_latest,
-         (unsigned long long)g_vr_device_restarts);
+         (unsigned long long)g_vr_ok, (unsigned long long)g_vr_stereo_frames, (unsigned long long)g_vr_begin_fails,
+         (unsigned)g_vr_last_begin_rc, (unsigned long long)g_vr_queue_full, (unsigned long long)g_vr_no_frame,
+         (unsigned long long)g_vr_submit_fails, (unsigned)g_vr_last_param_rc, (unsigned)g_vr_last_submit_rc,
+         (int)g_vr_latest, (unsigned long long)g_vr_device_restarts, (unsigned long long)g_vr_stereo_blocks);
 }
 
 static void *vr_thread(void *arg)

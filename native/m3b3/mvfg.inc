@@ -98,6 +98,10 @@ static VkImageView g_fg_lvl[2][FG_LEVELS + 1] = {};
 static uint32_t g_fg_lvl_w[FG_LEVELS + 1], g_fg_lvl_h[FG_LEVELS + 1];
 static VkBuffer g_fg_snap = VK_NULL_HANDLE, g_fg_keys = VK_NULL_HANDLE, g_fg_tags = VK_NULL_HANDLE;
 static VkSampler g_fg_sampler = VK_NULL_HANDLE;
+/* the last recorded block's frame count and render size / near plane (vr.inc's eye pairs, recorded after it) */
+static uint64_t g_fg_block_count = 0;
+static uint32_t g_fg_block_rw = FG_RW, g_fg_block_rh = FG_RH;
+static float g_fg_block_near = 0.05f;
 
 static VkImageView fg_image(VkDevice device, VmaAllocator allocator, uint32_t w, uint32_t h)
 {
@@ -503,6 +507,10 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     pc.sx = (float)FG_OW / (float)rw;
     pc.sy = (float)FG_OH / (float)rh;
     pc.near_z = near_z;
+    g_fg_block_count = count;
+    g_fg_block_rw = rw;
+    g_fg_block_rh = rh;
+    g_fg_block_near = near_z;
     /* did the game run its upscaler (new motion) since the last block? */
     const uint64_t calls = g_mv_calls;
     const uint64_t new_calls = calls - g_fg_calls_seen;

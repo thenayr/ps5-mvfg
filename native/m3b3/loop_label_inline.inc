@@ -203,9 +203,6 @@ static bool show(int32_t handle, uint32_t b, const void *src, bool gpu_src, int3
     if (rc != 0)
         return false;
     g_buf_last[b] = (int64_t)g_vo_flips;
-#if G6_VR
-    vr_shown(b);
-#endif
     g_vo_flips++;
     return true;
 }
@@ -489,6 +486,7 @@ struct chain_slot
     uint64_t seq;
     uint32_t words;
     uint32_t gens; /* generated frames the chain writes (0: LSFG still building its history) */
+    bool stereo;   /* vr.inc recorded the eye pairs of its frames (step 2) */
     uint32_t buf[INLINE_MAX_WORDS];
 };
 static chain_slot g_slots[3];
@@ -588,6 +586,7 @@ struct present_job
     uint32_t target; /* LSFG's output set holding them */
     const void *real;
     bool real_gpu;   /* the real frame's source is GPU-written (the game's buffer): flush before the copy */
+    bool stereo;     /* the block wrote this frame's eye pairs (vr.inc): the headset shows those */
 };
 static volatile uint64_t g_present_done = 0;    /* the last seq fully shown */
 static volatile uint64_t g_present_started = 0; /* the last seq whose chain is over (it ran, or was missed) */
@@ -642,6 +641,9 @@ static void present_now(const present_job &j)
         {
             g_submit_ok++;
             shown++;
+#if G6_VR
+            vr_shown(j.stereo ? vr_eye_index(j.target, g) : (int32_t)b);
+#endif
         }
         else
             g_last_rc = -1;
@@ -658,6 +660,10 @@ static void present_now(const present_job &j)
         const uint32_t b = take_buffer(h);
         int32_t rc = 0;
         (void)show(h, b, j.real, j.real_gpu, (int32_t)j.f.mode, (int64_t)j.f.arg, 30, &rc);
+#if G6_VR
+        if (rc == 0)
+            vr_shown(j.stereo ? vr_eye_index(j.target, 2) : (int32_t)b);
+#endif
         if (capture)
             capture_image(j.real, j.seq, "real", j.gens, j.target);
         g_last_real_rc = rc;
@@ -701,6 +707,7 @@ static void present_frame_job(const frame_job &j)
 {
     uint32_t gens = 0;
     bool chain_ran = false; /* its marker was reached: everything in the block ran */
+    bool stereo = false;    /* and wrote the eye pairs */
     if (j.chained)
     {
         chain_slot &s = g_slots[j.seq % 3];
@@ -734,6 +741,7 @@ static void present_frame_job(const frame_job &j)
             }
             g_marker_wait_ns += TSC_NS(m0, tsc());
             chain_ran = reached;
+            stereo = reached && s.stereo;
             if (reached)
                 gens = g_hide_gens ? 0 : s.gens; /* the A/B: chains still run in the game's stream, real frames only */
             else
@@ -746,7 +754,7 @@ static void present_frame_job(const frame_job &j)
     /* the calibration copies this frame's ring image BEFORE it is presented: once it is, the worker may refill it */
     cal_after_present(j.seq, chain_ran, j.frame);
 #endif
-    present_now(present_job{j.f, j.seq, gens, j.target, j.frame, false});
+    present_now(present_job{j.f, j.seq, gens, j.target, j.frame, false, stereo});
 #if G6_MVVIEW
     /* after the frame is on screen; the save itself runs on mvview's writer thread */
     mvview_after_chain(j.seq, chain_ran, j.chained,
@@ -821,7 +829,7 @@ static void direct_frame(const label_slot &f, uint64_t seq)
     const void *src = (const void *)(uintptr_t)game_buf(f.buf);
     g_direct_frames++;
     __atomic_store_n(&g_present_started, seq, __ATOMIC_RELEASE);
-    present_now(present_job{f, seq, 0, 0, src, true});
+    present_now(present_job{f, seq, 0, 0, src, true, false});
 }
 
 static void queue_frame_job(const frame_job &j)
@@ -881,8 +889,15 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
 #if G6_MVFG
         /* item 51: the motion-vector generator in place of LSFG's chain, on the same ring and output images */
         const bool has_gens = g_fg_on ? mvfg_record(cmd, seq, gens, target) : g_backend->Record(cmd, gens, target);
+#if G6_VR
+        /* step 2: the eye pairs of this block's frames, from the generator's depth (VR on, mvfg running) */
+        const bool stereo = has_gens && vr_record(cmd, seq, gens, target);
+#else
+        const bool stereo = false;
+#endif
 #else
         const bool has_gens = g_backend->Record(cmd, gens, target);
+        const bool stereo = false;
 #endif
 #if G6_MVVIEW
         mvview_record(cmd, seq, g_inline_misses); /* a capture's one dispatch, after the chain, in the same block */
@@ -896,6 +911,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
                 s.seq = seq;
                 s.words = n;
                 s.gens = has_gens ? gens : 0;
+                s.stereo = stereo;
                 __atomic_store_n(&s.state, SLOT_READY, __ATOMIC_RELEASE);
                 built = true;
                 if (g_flips < 8)
