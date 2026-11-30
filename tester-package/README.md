@@ -19,8 +19,8 @@ It changes the running game's memory only. Nothing on the console is modified ex
 - **On 11.60** (backports that keep PSSR): the **"PSSR off"** patch, every launch: either its PS Patch System entry
   (`patches/PPSA38500.xml`) or `pssroff.elf` sent before the game. Without it the game check fails and the game uses
   an upscaler the frame generation can't read.
-- **Not together with** VI-Patch's Weather fix, Ultrawide, FOV or Unlock hidden settings (they use the same code
-  area), or a PS5 Pro preset patch.
+- **VI-Patch** (game 01.002.001) can run alongside: tested with its payload v1.7 and Weather fix, FOV and Unlock
+  hidden settings on. Ultrawide is not tested. **Not together with** a PS5 Pro preset patch.
 - **The target game's exact build (title PPSA38500, EUR) with the same backport.** The payload checks the
   game's code before it writes anything; on any other build it stops and tells you, without touching the game.
 - **Lossless Scaling 3.2.2.0** — your own copy from Steam. Its `Lossless.dll` is in the app's Steam folder

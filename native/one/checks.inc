@@ -1,13 +1,14 @@
 /* checks.inc (included by gta6fg.c) - the safety checks a build for other consoles needs (HANDOFF item 57).
  *  one_verify_game: called by m2inj (M2INJ_VERIFY) the moment the game is linked, BEFORE it writes anything: the
  *    game's code must hash to the build these addresses were made for (fingerprint.h from
- *    native/tools/eboot_fingerprint.py) and the code cave must still be empty. It reports which of the regions
- *    differs, so a mismatch says where. ONE_DIAG (build.sh DIAG=1, item 58) downgrades a fingerprint mismatch to a
- *    WARNING and also prints the differing bytes - to learn what a tester's build differs in. It does NOT loosen the
- *    per-write guards (m2inj's stub/GOT checks, m3b3c's SetFlip check, the world-wait apply-original and cave-empty
- *    checks, mvview's apply-original check, the exact-value checks below); those stay hard, so nothing is written to
- *    a wrong site. The code cave must still be empty even under ONE_DIAG (a non-empty cave = a module already
- *    resident). Two code changes are then made, with the game stopped, only after every check passed (each also
+ *    native/tools/eboot_fingerprint.py) and our code ranges (reg_shared.h LAYOUT_CODE_*) must still be padding. It
+ *    reports which of the regions differs, so a mismatch says where. ONE_DIAG (build.sh DIAG=1, item 58) downgrades a
+ *    fingerprint mismatch to a WARNING and also prints the differing bytes - to learn what a tester's build differs
+ *    in. It does NOT loosen the per-write guards (m2inj's stub/GOT checks, m3b3c's SetFlip check, the world-wait
+ *    apply-original and cave-empty checks, mvview's apply-original check, the exact-value checks below); those stay
+ *    hard, so nothing is written to a wrong site. Our code ranges must still be padding even under ONE_DIAG (else a
+ *    module is already resident, or another mod's patch sits there). Two code changes are then made, with the game
+ *    stopped, only after every check passed (each also
  *    accepted as already made):
  *    - PSSR off: the PSSR availability stub returns 0 (the 13.00 backport's change) and the game's cached answer
  *      of it is cleared (on 13.60 the game has already asked by now), so the game uses the fallback upscaler
@@ -60,16 +61,25 @@ int one_verify_game(int pid, uintptr_t base, int native) {
         cum += n;
 #endif
     }
-    int cave_ok = 1, first = -1;
-    for (uint32_t off = 0; off < FP_CAVE_LEN && cave_ok; off += (uint32_t)sizeof(buf)) {
-        if (rd((pid_t)pid, base + FP_CAVE_VA + off, buf, sizeof(buf)) != 0) {
-            cave_ok = 0;
-            break;
+    /* our two code ranges (reg_shared.h LAYOUT_CODE_*) must still be padding; the rest of the spare room is other
+     * mods' (VI-Patch) */
+    _Static_assert(FP_PAD_VA <= LAYOUT_CODE_A && LAYOUT_CODE_A_END <= LAYOUT_CODE_B && LAYOUT_CODE_B_END <= FP_PAD_END,
+                   "our code ranges are not in the text's spare room");
+    static const uint32_t CAVE[2][2] = {{LAYOUT_CODE_A, LAYOUT_CODE_A_END}, {LAYOUT_CODE_B, LAYOUT_CODE_B_END}};
+    int cave_ok = 1;
+    for (size_t c = 0; c < 2 && cave_ok; c++) {
+        int first = -1;
+        for (uint32_t va = CAVE[c][0]; va < CAVE[c][1] && cave_ok; va += (uint32_t)sizeof(buf)) {
+            const uint32_t n = CAVE[c][1] - va < sizeof(buf) ? CAVE[c][1] - va : (uint32_t)sizeof(buf);
+            if (rd((pid_t)pid, base + va, buf, n) != 0) {
+                cave_ok = 0;
+                break;
+            }
+            if (first < 0)
+                first = buf[0];
+            for (uint32_t i = 0; i < n && cave_ok; i++)
+                cave_ok = buf[i] == (uint8_t)first;
         }
-        if (first < 0)
-            first = buf[0];
-        for (size_t i = 0; i < sizeof(buf) && cave_ok; i++)
-            cave_ok = buf[i] == (uint8_t)first;
     }
     const int fp_ok = h == FP_HASH && mismatch == 0;
     uint64_t pssr = 0;
@@ -88,11 +98,15 @@ int one_verify_game(int pid, uintptr_t base, int native) {
     }
     out("game check: code fingerprint %016lx (expected %016lx), %d region(s) differ, code cave %s, PSSR stub %s "
         "(answer %s), TileHeap %s\n",
-        (unsigned long)h, (unsigned long)FP_HASH, mismatch, cave_ok ? "empty" : "NOT EMPTY",
+        (unsigned long)h, (unsigned long)FP_HASH, mismatch, cave_ok ? "free" : "NOT FREE",
         !pssr_ok ? "UNKNOWN" : pssr == FP_PSSR_OFF_HEAD ? "off" : "the game's own",
         !flag_ok ? "UNKNOWN" : pssr_flag & 1 ? "PSSR, cached" : "none cached",
         !th_ok ? "UNKNOWN" : th_orig ? "the game's own" : "shrunk");
     const int sites_ok = cave_ok && pssr_ok && flag_ok && th_ok;
+    if (!cave_ok)
+        out("game check: something already sits where the frame generation's code goes (%#x..%#x, %#x..%#x): the "
+            "frame generation from an earlier send, or another mod's patch - close the game, turn that patch off\n",
+            LAYOUT_CODE_A, LAYOUT_CODE_A_END, LAYOUT_CODE_B, LAYOUT_CODE_B_END);
 #ifdef ONE_DIAG
     if (!sites_ok) {
         out("game check: a module is already resident or a site to change is not as expected -> refusing even in "
@@ -106,7 +120,7 @@ int one_verify_game(int pid, uintptr_t base, int native) {
         out("game check: the build this was made for\n");
 #else
     const int ok = fp_ok && sites_ok;
-    out("game check: %s\n", ok ? "the build this was made for" : "A DIFFERENT BUILD: not touching it");
+    out("game check: %s\n", ok ? "the build this was made for" : !fp_ok ? "A DIFFERENT BUILD: not touching it" : "not touching it");
     if (!ok)
         return 0;
 #endif

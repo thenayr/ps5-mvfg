@@ -38,6 +38,7 @@
 #include "threadblob_blob.h"
 #include "alloc_shared.h"
 #include "reg_shared.h" /* the reghook's struct: read mod_region (the pre-allocated module region) */
+#include "proc_write.h"
 
 /* the embedded ps5vk module (mod-native.elf) as a raw binary object (ld -r -b binary) */
 extern const unsigned char _binary_vk_bin_start[];
@@ -56,12 +57,11 @@ extern const unsigned char _binary_lossless_bin_end[];
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
 #define VA_SF_STUB 0x8f69210u
 #define VA_SF_GOT 0xa3eb6c0u
-#define VA_CAVE 0x8f6b000u
-#define VA_CAVE_END 0x8f6c000u
-#define VA_DATA 0xe7c7000u
-#define VA_REG_DATA 0xe7c6000u /* the reghook's reg_shared (m2r), for the pre-allocated module region */
+#define VA_CAVE TB_VA             /* the threadblob: its SetFlip hook here, its thread part at + TB_THREAD_OFF */
+#define VA_DATA ALLOC_VA_SHARED
+#define VA_REG_DATA REG_VA_SHARED /* the reghook's reg_shared (m2r), for the pre-allocated module region */
 #define VA_EBOOT_END 0xe7c8000u
-#define THREAD_ENTRY_OFF 0x400u
+#define THREAD_ENTRY_OFF TB_THREAD_OFF
 #define MARKER_PATH "/data/gta6-lsfg-ok.txt"
 #define RUN_ENTRY 1 /* 0 = dry run: load + relocate + resolve imports, but do NOT call module_start */
 /* M3e in-process load (default 1): build the fully-relocated image in the payload's OWN memory, write
@@ -237,10 +237,11 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n, const char *
     uint8_t *back = malloc(n);
     if (!back)
         return -1;
-    int ok = (kernel_proc_copyin(pid, src, (intptr_t)addr, n) == 0 && rd(pid, addr, back, n) == 0 &&
+    int ok = (proc_copyin_paged(kernel_proc_copyin, pid, src, addr, n) == 0 && rd(pid, addr, back, n) == 0 &&
               memcmp(back, src, n) == 0);
     if (!ok)
-        ok = (mdbg_copyin(pid, src, (intptr_t)addr, n) == 0 && rd(pid, addr, back, n) == 0 && memcmp(back, src, n) == 0);
+        ok = (proc_copyin_paged(mdbg_copyin, pid, src, addr, n) == 0 && rd(pid, addr, back, n) == 0 &&
+              memcmp(back, src, n) == 0);
     free(back);
     if (what)
         out("  %s: %zu bytes at %#lx %s\n", what, n, (unsigned long)addr, ok ? "written" : "FAILED");
@@ -473,7 +474,12 @@ dyn_done:
     }
 
     /* ---- install the hook + shared struct ---- */
-    static uint8_t blob[VA_CAVE_END - VA_CAVE];
+    static uint8_t blob[TB_THREAD_OFF + (ONE_VA_STUB - LAYOUT_CODE_B)];
+    if (threadblob_blob_len <= TB_THREAD_OFF || threadblob_blob_len > sizeof(blob)) {
+        out("ABORT: threadblob is %u bytes, not a SetFlip hook + thread part that fit\nm3b2c: done\n",
+            threadblob_blob_len);
+        return 1;
+    }
     memcpy(blob, threadblob_blob, threadblob_blob_len);
     int nph = 0;
     for (unsigned i = 0; i + 8 <= threadblob_blob_len; i++) {
@@ -563,8 +569,9 @@ dyn_done:
             out("  no reg_shared (magic %#lx) -> late alloc with fallback range\n", (unsigned long)rs.magic);
         }
     }
-    if (wr(pid, data, &s, sizeof(s), "shared struct") != 0 ||
-        wr(pid, cave, blob, threadblob_blob_len, "threadblob") != 0) {
+    /* two pieces: the gap between the SetFlip hook part and the thread part is another mod's code (reg_shared.h) */
+    if (wr(pid, data, &s, sizeof(s), "shared struct") != 0 || wr(pid, cave, blob, TB_SF_MAX, "threadblob hook") != 0 ||
+        wr(pid, cave + TB_THREAD_OFF, blob + TB_THREAD_OFF, threadblob_blob_len - TB_THREAD_OFF, "threadblob thread") != 0) {
         out("ABORT: install writes failed\nm3b2c: done\n");
         return 1;
     }

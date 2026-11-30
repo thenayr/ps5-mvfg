@@ -31,20 +31,20 @@
 
 #include "reg_shared.h"
 #include "alloc_shared.h"
+#include "proc_write.h"
 
 int m2inj_main(void);
 int m3b3c_main(void);
 
 #define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
-#define VA_REG_DATA 0xe7c6000u            /* m2inj's reg_shared */
+#define VA_REG_DATA REG_VA_SHARED         /* m2inj's reg_shared */
 #define VA_APPLY_SLOT (0xa34c4e0u + 13u * 8u) /* the fallback upscaler's vtable, slot 13 = apply (mvview.inc) */
 #define VA_APPLY_ORIG 0x62eae60u
-#define VA_STUB 0x8f6af80u                /* the cave's gap after the reghook blob (0x8f6a000 + 3877 bytes; m2r/build.sh checks it ends before here) */
-#define VA_STUB_END 0x8f6b000u            /* m3b3c's threadblob starts here */
-#define VA_ALLOC_DATA 0xe7c7000u          /* m3b3c's alloc_shared */
-#define VA_EBOOT_END 0xe7c8000u
-#define VA_COUNT (VA_EBOOT_END - 8u)      /* the stub's call counter: the image's last 8 bytes, past both structs */
+#define VA_STUB ONE_VA_STUB               /* after the threadblob's thread part (m3b2/build-blobs.sh checks it ends before) */
+#define VA_STUB_END LAYOUT_CODE_B_END
+#define VA_ALLOC_DATA ALLOC_VA_SHARED     /* m3b3c's alloc_shared */
+#define VA_COUNT ONE_VA_COUNT             /* the stub's call counter: the last 8 bytes of our data, past both structs */
 #define LOG_PATH "/data/gta6-fg-loader.txt"
 #ifndef ONE_60
 #define ONE_60 0 /* build.sh VARIANT=60: the 30->60 Lossless Scaling module (m3b3c.elf 9ee710a7) */
@@ -163,9 +163,10 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
     uint8_t back[64];
     if (n > sizeof(back))
         return -1;
-    if (kernel_proc_copyin(pid, src, (intptr_t)addr, n) == 0 && rd(pid, addr, back, n) == 0 && memcmp(back, src, n) == 0)
+    if (proc_copyin_paged(kernel_proc_copyin, pid, src, addr, n) == 0 && rd(pid, addr, back, n) == 0 &&
+        memcmp(back, src, n) == 0)
         return 0;
-    if (mdbg_copyin(pid, src, (intptr_t)addr, n) == 0 && rd(pid, addr, back, n) == 0 && memcmp(back, src, n) == 0)
+    if (proc_copyin_paged(mdbg_copyin, pid, src, addr, n) == 0 && rd(pid, addr, back, n) == 0 && memcmp(back, src, n) == 0)
         return 0;
     return -1;
 }

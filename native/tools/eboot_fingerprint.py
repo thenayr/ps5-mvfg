@@ -23,9 +23,8 @@ REGIONS = [
     (0x62e8200, 0xe00, "the upscaler's shader-slot setup"),
     (0x62eae60, 0x800, "the upscaler's apply (mvview's hook, the world wait)"),
 ]
-# the cave m2inj and m3b3c write into: past the text's file end, the zero-filled rest of its last page (m4b measured
-# it all zero) - checked separately as "one repeated byte", like gta6fg.c's stub gap check
-CAVE = (0x8f6a000, 0x2000)
+# the spare room m2inj and m3b3c write into is past the text's file end, the zero-filled rest of its last page (m4b
+# measured it all zero); where in it is m2r/reg_shared.h's layout (LAYOUT_CODE_*), checked as untouched by checks.inc
 # the PSSR availability check's PLT stub (libkernel yu17wG8L5FI): its first 8 bytes are the game's own
 # (ff 25 <disp32> 68 06 = jmp [GOT]; push) on firmware that runs the game natively, or the 13.00 backport's
 # 31 c0 c3 (xor eax,eax; ret) - which ps-patch-system's "PSSR off" patch and the payload also write. Emitted as the
@@ -40,7 +39,7 @@ phnum, = struct.unpack_from("<H", data, 0x38)
 phs = [struct.unpack_from("<IIQQQQQQ", data, phoff + i * 56) for i in range(phnum)]
 text = next(p for p in phs if p[0] == 1 and p[1] & 1)
 t_off, t_va, t_fsz, t_msz = text[2], text[3], text[5], text[6]
-assert t_va + t_fsz <= CAVE[0] and CAVE[0] + CAVE[1] <= ((t_va + t_msz + 0x3fff) & ~0x3fff), "cave not in the text's last page"
+PAD = (t_va + t_fsz, (t_va + t_msz + 0x3fff) & ~0x3fff)
 
 def fnv(bs, h=0xcbf29ce484222325):
     for b in bs:
@@ -93,7 +92,8 @@ with open(a.out, "w", newline=NL) as f:
     for va, n, why in REGIONS:
         f.write("    {%#x, %#x}, /* %s */" % (va, n, why) + NL)
     f.write("};" + NL + "#define FP_HASH 0x%016xull" % h + NL)
-    f.write("#define FP_CAVE_VA %#xu" % CAVE[0] + NL + "#define FP_CAVE_LEN %#xu /* must read as one repeated byte */" % CAVE[1] + NL)
+    f.write("#define FP_PAD_VA %#xu /* the text's end: from here to FP_PAD_END is zero-filled spare room */" % PAD[0]
+            + NL + "#define FP_PAD_END %#xu" % PAD[1] + NL)
     f.write("#define FP_PSSR_VA %#xu" % PSSR_VA + NL)
     f.write("#define FP_PSSR_ORIG_HEAD 0x%016xull /* first 8 bytes, little-endian: jmp [GOT]; push */"
             % int.from_bytes(PSSR_ORIG_HEAD, "little") + NL)

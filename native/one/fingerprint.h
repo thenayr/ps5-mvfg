@@ -9,8 +9,8 @@ static const struct { uint32_t va, len; } FP_REGIONS[] = {
     {0x62eae60, 0x800}, /* the upscaler's apply (mvview's hook, the world wait) */
 };
 #define FP_HASH 0x7fa4caf7e90ffc0aull
-#define FP_CAVE_VA 0x8f6a000u
-#define FP_CAVE_LEN 0x2000u /* must read as one repeated byte */
+#define FP_PAD_VA 0x8f692dcu /* the text's end: from here to FP_PAD_END is zero-filled spare room */
+#define FP_PAD_END 0x8f6c000u
 #define FP_PSSR_VA 0x8f67550u
 #define FP_PSSR_ORIG_HEAD 0x06680148330a25ffull /* first 8 bytes, little-endian: jmp [GOT]; push */
 #define FP_PSSR_OFF_HEAD 0x0668014833c3c031ull /* the same with xor eax,eax; ret over its first 3 bytes */

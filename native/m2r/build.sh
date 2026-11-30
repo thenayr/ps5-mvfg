@@ -25,8 +25,10 @@ import hashlib, sys
 b = open(sys.argv[1], 'rb').read()
 ph = (0x5a5a4d52425a5a5a).to_bytes(8, 'little')
 assert b.count(ph) >= 1, f"placeholder x{b.count(ph)} (need >=1)"
-# native/one's world-wait stub goes at cave + 0xf80 (gta6fg.c VA_STUB): the blob must end before it
-assert len(b) <= 0xf80, f"reghook blob is {len(b)} bytes, over the 0xf80 the cave leaves before the stub"
+# the threadblob's SetFlip hook follows at cave + REG_BLOB_MAX (reg_shared.h): the blob must end before it
+import re
+lim = int(re.search(r"#define REG_BLOB_MAX (0x[0-9A-Fa-f]+)u", open(sys.argv[4]).read()).group(1), 16)
+assert len(b) <= lim, f"reghook blob is {len(b)} bytes, over the {lim:#x} the cave leaves before the threadblob"
 # the sources this blob was built from (line endings normalised); native/one/build.sh refuses a stale blob
 src = hashlib.sha256(b"".join(open(p, 'rb').read().replace(b"\r", b"") for p in sys.argv[3:5])).hexdigest()[:16]
 with open(sys.argv[2], 'w') as f:

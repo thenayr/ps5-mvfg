@@ -196,7 +196,7 @@ static void *test_worker(void *arg)
 #include <cstring>
 
 #define GAME_BASE          0x400000ull          /* eboot image base (M0a; stable across launches) */
-#define REG_STRUCT_ADDR    (GAME_BASE + 0xe7c6000) /* m2r reghook's reg_shared (VA_DATA) */
+#define REG_STRUCT_ADDR    (GAME_BASE + REG_VA_SHARED) /* m2r reghook's reg_shared (reg_shared.h, included below) */
 #define SETFLIP_GOT_ADDR   (GAME_BASE + 0xa3eb6c0) /* sceAgcDcbSetFlip GOT (VADDR 0xa3eb6c0; runtime 0xa7eb6c0 per the payload logs) */
 #define BUF_BYTES_EXPECTED 33423360ull          /* 3840 * 2176 * 4 (M2a pitch/aligned height) */
 

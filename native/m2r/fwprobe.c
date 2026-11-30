@@ -196,54 +196,53 @@ static int game_check(pid_t pid, uintptr_t base) {
             for (uint32_t i = 0; i < n; i++)
                 h = (h ^ buf[i]) * 0x100000001b3ull;
         }
-    int cave_ok = 1, first = -1;
-    for (uint32_t off = 0; off < FP_CAVE_LEN && cave_ok; off += (uint32_t)sizeof(buf)) {
-        if (rd(pid, base + FP_CAVE_VA + off, buf, sizeof(buf)) != 0) {
+    /* the text's spare room: who uses which part (non-zero runs, gaps under 16 merged), named when they match a known
+     * other mod (VI-Patch for 01.002.001, github.com/ZiZc3/VI-Patch src/patches.h); ours must be free */
+    static const struct { uint32_t va, len; const char *who; } KNOWN[] = {
+        {0x8f692e0, 156, "VI-Patch First person"},
+        {0x8f69400, 381, "VI-Patch Unlock hidden settings (payload)"},
+        {0x8f69580, 378, "VI-Patch No clothing"},
+        {0x8f69700, 233, "VI-Patch Mandy / Vicky"},
+        {0x8f69800, 893, "VI-Patch No clothing"},
+        {0x8f69b80, 1127, "VI-Patch Mandy / Vicky"},
+        {0x8f6a000, 501, "VI-Patch No clothing"},
+        {0x8f6a220, 76, "VI-Patch Ultrawide 21:9 / 32:9"},
+        {0x8f6a270, 302, "VI-Patch FOV (payload)"},
+        {0x8f6a39e, 88, "VI-Patch No clothing"},
+        {0x8f6a400, 506, "VI-Patch Weather fix"},
+        {LAYOUT_CODE_A, LAYOUT_CODE_A_END - LAYOUT_CODE_A, "the frame generation (reghook, SetFlip hook)"},
+        {0x8f6b880, 274, "VI-Patch Unlock hidden settings (payload)"},
+        {LAYOUT_CODE_B, LAYOUT_CODE_B_END - LAYOUT_CODE_B, "the frame generation (thread, world-wait stub)"},
+        {0x8f6bfa8, 80, "VI-Patch FOV (payload)"},
+    };
+    static uint8_t cave[FP_PAD_END - FP_PAD_VA];
+    int cave_ok = rd(pid, base + FP_PAD_VA, cave, sizeof(cave)) == 0;
+    for (uint32_t va = LAYOUT_CODE_A; va < LAYOUT_CODE_B_END && cave_ok; va++)
+        if ((va < LAYOUT_CODE_A_END || va >= LAYOUT_CODE_B) && cave[va - FP_PAD_VA])
             cave_ok = 0;
-            break;
+    out("  code fingerprint %016lx (expected %016lx), frame generation's code ranges %s\n", (unsigned long)h,
+        (unsigned long)FP_HASH, cave_ok ? "free" : "NOT FREE");
+    for (uint32_t i = 0; i < sizeof(cave);) {
+        if (!cave[i]) {
+            i++;
+            continue;
         }
-        if (first < 0)
-            first = buf[0];
-        for (size_t i = 0; i < sizeof(buf) && cave_ok; i++)
-            cave_ok = buf[i] == (uint8_t)first;
-    }
-    out("  code fingerprint %016lx (expected %016lx), code cave %s\n", (unsigned long)h, (unsigned long)FP_HASH,
-        cave_ok ? "empty" : "NOT EMPTY");
-    if (!cave_ok) {
-        /* who is in the cave: the used ranges (non-zero bytes, gaps under 16 merged), named when they match a known
-         * other mod that writes there (VI-Patch for 01.002.001, github.com/ZiZc3/VI-Patch src/patches.h) */
-        static const struct { uint32_t va, len; const char *who; } KNOWN[] = {
-            {0x8f6a220, 76, "VI-Patch Ultrawide 21:9 / 32:9"},
-            {0x8f6a270, 302, "VI-Patch FOV (payload)"},
-            {0x8f6a400, 506, "VI-Patch Weather fix"},
-            {0x8f6b880, 79, "VI-Patch Unlock hidden settings (payload)"},
-            {0x8f6bfa8, 80, "VI-Patch FOV (payload)"},
-        };
-        static uint8_t cave[FP_CAVE_LEN];
-        if (rd(pid, base + FP_CAVE_VA, cave, sizeof(cave)) == 0) {
-            uint32_t i = 0;
-            while (i < FP_CAVE_LEN) {
-                if (!cave[i]) {
-                    i++;
-                    continue;
-                }
-                uint32_t j = i, zeros = 0;
-                for (uint32_t k = i; k < FP_CAVE_LEN && zeros < 16; k++) {
-                    zeros = cave[k] ? 0 : zeros + 1;
-                    if (cave[k])
-                        j = k + 1;
-                }
-                const char *who = 0;
-                for (size_t k = 0; k < sizeof(KNOWN) / sizeof(KNOWN[0]); k++)
-                    if (FP_CAVE_VA + i < KNOWN[k].va + KNOWN[k].len && KNOWN[k].va < FP_CAVE_VA + j)
-                        who = KNOWN[k].who;
-                out("    in use: %#x..%#x (%u bytes)%s%s\n", FP_CAVE_VA + i, FP_CAVE_VA + j, j - i, who ? " = " : "",
-                    who ? who : " (unknown)");
-                i = j;
-            }
-            out("    another mod uses the code area frame generation needs: turn that patch off to use frame generation\n");
+        uint32_t j = i, zeros = 0;
+        for (uint32_t k = i; k < sizeof(cave) && zeros < 16; k++) {
+            zeros = cave[k] ? 0 : zeros + 1;
+            if (cave[k])
+                j = k + 1;
         }
+        const char *who = 0;
+        for (size_t k = 0; k < sizeof(KNOWN) / sizeof(KNOWN[0]); k++)
+            if (FP_PAD_VA + i < KNOWN[k].va + KNOWN[k].len && KNOWN[k].va < FP_PAD_VA + j)
+                who = KNOWN[k].who;
+        out("    in use: %#x..%#x (%u bytes)%s%s\n", FP_PAD_VA + i, FP_PAD_VA + j, j - i, who ? " = " : "",
+            who ? who : " (unknown)");
+        i = j;
     }
+    if (!cave_ok)
+        out("    something sits where the frame generation's code goes: turn that patch off to use frame generation\n");
     if (h != FP_HASH) {
         /* per region, so a mismatch says which part differs (e.g. only the backport's patch) */
         for (size_t r = 0; r < sizeof(FP_REGIONS) / sizeof(FP_REGIONS[0]); r++) {
@@ -326,9 +325,9 @@ static const char *sym_name(uint64_t a) {
 }
 
 /* ---- attached mode: the game is already running (run after the frame generation payload) ----
- * Reads the launch hook's record (reg_shared, eboot+0xe7c6000) and watches it: how many times the game registered
- * display buffers, what its last registration was, and where ours went. Read-only like the rest. */
-#define VA_REG_DATA 0xe7c6000u
+ * Reads the launch hook's record (reg_shared, reg_shared.h REG_VA_SHARED) and watches it: how many times the game
+ * registered display buffers, what its last registration was, and where ours went. Read-only like the rest. */
+#define VA_REG_DATA REG_VA_SHARED
 static void dump_reg(const struct reg_shared *r) {
     out("  registrations seen %lu | last call: handle %#lx set %lu start %lu count %lu attr %#lx\n",
         (unsigned long)r->seen_calls, (unsigned long)r->last[0], (unsigned long)r->last[1], (unsigned long)r->last[2],

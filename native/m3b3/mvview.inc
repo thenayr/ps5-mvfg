@@ -46,8 +46,8 @@ static uint64_t g_mv_in[22];
 static volatile uint64_t g_mv_cuts = 0, g_mv_cuts_flag = 0, g_mv_cuts_fov = 0;
 
 /* the inputs, published for the loader (gta6fg.c reads them from outside the game, where chasing an unknown pointer
- * cannot fault): the free .bss after m4b's probe data (item 44: 0xe7c5500..0xe7c6000, unused since) */
-#define MV_PUB_ADDR (GAME_BASE + 0xe7c5500ull)
+ * cannot fault): the start of our .bss tail (m2r/reg_shared.h MV_VA_PUB) */
+#define MV_PUB_ADDR (GAME_BASE + MV_VA_PUB)
 #define MV_PUB_MAGIC 0x3142555056554d47ull /* "GMUVPUB1" */
 struct mv_pub
 {

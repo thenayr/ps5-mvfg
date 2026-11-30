@@ -114,7 +114,8 @@ patched on disk:
   appends ours to every registration of the same handle/set/start.
 - **No hook2:** with the early placement the second-allocator hook is not armed (`got2` = 0).
 
-Leave ps-patch-system's 40 FPS patch on and its code-cave patches off (they share the cave the payload uses).
+Leave ps-patch-system's 40 FPS patch on. The payload's code and data go where VI-Patch (01.002.001) puts none of its
+own (`native/m2r/reg_shared.h`, `LAYOUT_*`); a patch that writes into those ranges makes the game check refuse.
 
 ## Rebuilding the driver
 

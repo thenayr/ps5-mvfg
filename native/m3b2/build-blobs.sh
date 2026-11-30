@@ -35,5 +35,24 @@ EOF
 }
 
 blob threadblob.c threadblob.ld threadblob_blob 0x5a5a4132425a5a5a threadblob_blob.h
+# the two parts go to two places (m2r/reg_shared.h): the SetFlip hook must end by TB_SF_MAX, the thread part start at
+# TB_THREAD_OFF, and m3b3c writes only those two pieces (the gap between them is another mod's code)
+python3 - "$B/threadblob_blob.elf" "$B/threadblob_blob.bin" "$HERE/../m2r/reg_shared.h" "$LLVM_BIN/llvm-nm" <<'EOF'
+import os, re, subprocess, sys
+elf, binf, hdr, nm = sys.argv[1:5]
+h = open(hdr).read()
+v = {k: int(re.search(r"#define %s (0x[0-9A-Fa-f]+)u" % k, h).group(1), 16)
+     for k in ("LAYOUT_CODE_A", "LAYOUT_CODE_A_END", "LAYOUT_CODE_B", "ONE_VA_STUB", "REG_BLOB_MAX")}
+tb = v["LAYOUT_CODE_A"] + v["REG_BLOB_MAX"]
+sf_max, thread_off = v["LAYOUT_CODE_A_END"] - tb, v["LAYOUT_CODE_B"] - tb
+lines = subprocess.run([nm, "-S", "--defined-only", elf], capture_output=True, text=True).stdout.splitlines()
+sym = {p[3]: (int(p[0], 16), int(p[1], 16)) for p in (l.split() for l in lines) if len(p) == 4}
+assert sym["a_thread"][0] == thread_off, f"a_thread at {sym['a_thread'][0]:#x}, want {thread_off:#x}"
+sf_end = sum(sym["a_sf"])
+assert sym["a_sf"][0] == 0 and sf_end <= sf_max, f"a_sf ends at {sf_end:#x}, over {sf_max:#x}"
+end = os.path.getsize(binf)
+assert tb + end <= v["ONE_VA_STUB"], f"thread part ends at {tb + end:#x}, past the world-wait stub {v['ONE_VA_STUB']:#x}"
+print(f"threadblob: SetFlip hook ends {sf_end:#x} (max {sf_max:#x}), thread part {thread_off:#x}..{end:#x}")
+EOF
 blob markerblob.c markerblob.ld markerblob_blob none markerblob_blob.h
 echo "blobs built: threadblob_blob.h, markerblob_blob.h"
