@@ -176,12 +176,23 @@ Hmd2 stayed loaded in pid 868 (closed and terminated); VrTracker2 stayed loaded 
     different source (package param.json / content type / SceShellUI logic), not the mms appinfo.db attributes.
     (Caution: raw byte-patching appinfo.db races mms's launch-time writes and broke an index once; repair by local
     `REINDEX`+UPDATE then full-file overwrite at ≤1023-byte WRITEs, bump the change counter at offset 0x18/0x5c.)
-  - Next: RE SceShellUI/SceShellCore's launch-mode decision (what it reads to pick VR Mode), or test package-level
-    param.json VR flags. The `ps-patch-system` ShellCore `GetAppInfo` hook (`host/shellcode/shellcore_attribute.cpp`)
-    can set attributes live at launch, reversibly — but only helps if the decision reads that appinfo.
+  - **C1 (2026-11-30): RE'd the owners and probed the gate dynamically. Conclusion: a system wall, no reachable lever.**
+    - No system process holds Hmd2's VR-mode flag (`instance = HB+0xc0440`, flag `+0x308b` = 0 in SceSysCore/
+      AgcCompositor/SceShellCore/SceShellUI/SceVrTrackerDaemon). So Cinematic Mode drives the panel **below** the
+      libSceHmd2 API; "who owns VR" is not a Hmd2 instance we can contend for. The refuser is `SceSysAvControl.elf`
+      (53); processes that load Hmd2+VideoOut+reprojection: 55, 57, 58, 59, 73.
+    - Probed `EnableVrMode`/`ConfigureLayout` live in GTA via ps5debug `CMD_PROC_CALL` (0xBDAA0006). It succeeds
+      only RARELY and unreproducibly (twice across two sessions); normally `0x80290019`. The rare success never
+      latched VR mode (`+0x308b` stayed 0, `DisableVrMode` → `0x8a72001b` "not in VR"), and a bare `ConfigureLayout(3)`
+      success earlier gave a BLACK panel (compositor not pointed at our buffers). Re-opening our bus-32 port or
+      `ConfigureLayout(1)` does NOT re-arm the success. So there is no clean one-shot or state var to flip: a flat,
+      Shell-launched retail title cannot claim the VR panel, and even the rare grant does not composite our frames.
+  - Remaining (not done, low payoff): patch SceSysAvControl's layout gate (core system process, high risk; and the
+    black-panel result implies it still would not display our buffers), or get the Shell to launch GTA as a genuine
+    VR title (not driven by editable metadata — see above). Practical status: **in-headset VR is parked here.**
 - Window size: unmeasured (everything seen so far was Cinematic Mode).
 
-**2. Stereo. Code written 2026-11-30 (uncommitted); blocked on Gate B.**
+**2. Stereo. Code written 2026-11-30 (committed bf17358); runs but blocked on Gate B (parked).**
 - `vrstereo.comp` (backward disparity warp, per eye, from mvfg's per-time depth) writes side-by-side 3840×2160 eye
   pairs into 6 extra VR buffers (4..9), in mvfg's inline block; HUD boxes at zero disparity; baseline
   `/data/gta6-fg-vr-ipd` (mm, default 63, 0 = flat).
