@@ -190,6 +190,23 @@ Hmd2 stayed loaded in pid 868 (closed and terminated); VrTracker2 stayed loaded 
   - Remaining (not done, low payoff): patch SceSysAvControl's layout gate (core system process, high risk; and the
     black-panel result implies it still would not display our buffers), or get the Shell to launch GTA as a genuine
     VR title (not driven by editable metadata — see above). Practical status: **in-headset VR is parked here.**
+  - **Ghost-VR (theghostonline, GPL-3.0, same author as HLA-PSVR2) cross-check (2026-12-01).** It runs PS4 PSVR,
+    PC VR and flat games in PSVR2 on a jailbroken PS5, so it solved the panel problem — but only for VR-classified
+    hosts. Its PS4 path (`ps4/agent/vr2.c`, `ps5compat.c`) injects into the game like us and:
+    - `ps5compat_allow_vr_layout()` sets libSceVideoOut `+0x358d4 = 1` (the "attribute3 0x400 lets the app change the
+      output layout" cache). Confirms our `+0x358d4` reading. GTA already has `0x400` there (from the Gate A
+      appinfo.db edit), so this is already satisfied for GTA.
+    - Overrides on VideoOut: `sceKernelIsPs4Process`→PS5, `get_authinfo`→set capability bit 62 (PS5 pixel formats /
+      native output bus 0x200). These are PS4→PS5 shims; GTA is already a PS5 process, so they are no-ops for it.
+    - Override on Hmd2: `sceSystemServiceGetStatus` clears status byte 5, because "with the headset in VR mode the
+      system reports the title as background, and **Hmd2 then shows black**." This is exactly our black-panel result.
+    - `vr_mode_on()` **retries `EnableVrMode` up to 30× (2 s apart) after `wait_headset_ready()`**, then opens bus 32.
+    - Tested the applicable parts live on GTA (set `+0x358d4=1`, bus-32 closed, 16× retry, Ghost-VR order):
+      `EnableVrMode` still `0x80290019` every time. So Ghost-VR's recipe does NOT lift GTA's refusal — because its
+      hosts (VR PS4 games, or its own homebrew app PPSA99480 installed via ShadowMount+) are **VR-classified at
+      launch**, which lets the system allow their `EnableVrMode`. A VR PS4 game even toggles VR↔cinematic per scene.
+    - **Takeaway:** the gate is the title's VR classification at launch (signed package / homebrew metadata), not any
+      in-process patch. GTA, a retail flat PS5 title, cannot be reclassified by editable metadata. Confirms "parked".
 - Window size: unmeasured (everything seen so far was Cinematic Mode).
 
 **2. Stereo. Code written 2026-11-30 (committed bf17358); runs but blocked on Gate B (parked).**
