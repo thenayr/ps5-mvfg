@@ -3,7 +3,7 @@
 Status: **design; step 0 probes done (2026-11-30).** Nothing is built yet.
 - The headset path inside the game is proven up to `sceHmd2Open`: the 2026-11-29 attempt, `gta6-dump/vr/HANDOFF.md`
   in the patch-system repo, and the `ps5-pro` skill. Step 0 re-proved it with FG running (§6).
-- That attempt's blocker, GPU memory, is gone (§2). The new blocker is CPU (flexible) memory for VrTracker2 (§7).
+- That attempt's blocker, GPU memory, is gone (§2). No blocker found for step 1.
 
 ## 1. Goal
 
@@ -30,7 +30,8 @@ reprojection keeps it steady when you turn your head. With step 3 your head turn
 | Hmd2 opens `/dev/hmd2_cmd` and `/dev/hmd2_imu` once, in its module start (`+0x2b140`). Loaded before the headset enumerates, both fds stay −1 and every `sceHmd2Open` returns `0x8a720007` (the `0x8008bc68` ioctl on fd −1). Calling `+0x2b140` again with the headset connected opens them (fds 31/32); then Initialize = 0 and Open = handle `0xe020000` | 2026-11-30 probe, pid 868 |
 | With FG running the game has a **253 MiB** free direct-memory block (`sceKernelAvailableDirectMemorySize`), versus 1 MB without FG. HLA's own `direct_alloc` fits the VR buffers without touching FG's pool | 2026-11-30 probe |
 | Reprojection sizes: work 1 MiB, display 96 MiB (`ReprojectionQuery{Buffer,DisplayBuffer}SizeAlign`) | 2026-11-30 probe |
-| **Flexible (CPU) memory free: 2 MiB.** `sceSysmoduleLoadModule(0x12b)` (VrTracker2) fails with `0x805a10ff`; afterwards every sysmodule call in the process returns `0x805a10ff`, including `IsLoaded(0x12a)` | 2026-11-30 probe, `sceKernelAvailableFlexibleMemorySize` |
+| **Only one sysmodule call works per process through ps5debug `PROC_CALL`.** The first `sceSysmoduleLoadModule` returns 0 (Hmd2 with FG, or VrTracker2 without FG); every later sysmodule call, even `IsLoaded`, returns `0x805a10ff`. It is a probe artifact, not memory: VrTracker2 loads alone without FG (base `0x801bc8000`), and free flexible memory is 2 MiB both with and without FG, unchanged by the load. The 2026-11-29 in-game thread loaded both | 2026-11-30 probes, pids 868 and 887 |
+| VrTracker2 `QueryMemory({0x20,0})` → 32 MiB, align 64 KiB | 2026-11-30 probe, pid 887 |
 | `sceHmd2Initialize` = 0, `GetFieldOfView` = 0 (tangents 1.84 / 0.95 / 1.33 / 1.33), `sceHmd2Open` works with the logged-in user `0x10d57d6e` only | 2026-11-29 |
 | The VR runtime needs ~153 MB of GPU memory: tracker work 32 MB + reprojection work 1 MB + reprojection display 96 MB + eye buffers 24 MB. In-game, the largest free direct-memory block was 1 MB | 2026-11-29 |
 | **FG's own GPU pool has room:** 1254 MiB at `0x20a000000`, type 12, mapped `0x33` (CPU+GPU RW), the same recipe the VR runtime uses. The driver has used **714 MiB**, leaving **~540 MiB** | ps5debug read of the driver's pool state at `module + 0x1d410d8` (`base, bytes, used`), 2026-11-30, FG running |
@@ -124,13 +125,14 @@ Yes, and they are what makes it comfortable.
 
 ## 6. Steps, each with its check
 
-**0. Probes, no new code: done 2026-11-30** (ps5debug `CMD_PROC_CALL` / read / write on pid 868 with FG; results in §2):
+**0. Probes, no new code: done 2026-11-30** (ps5debug `CMD_PROC_CALL` / read / write on pid 868 with FG, then pid
+887 without; results in §2):
 1. `sceHmd2Initialize` → 0: the VR-app bit is still set;
-2. Hmd2 loads, Initialize, Open(user) → handle `0xe020000`, but only after re-running the device start. **VrTracker2
-   does not load** (flexible memory, §7);
-3. reprojection needs 1 + 96 MiB; 253 MiB of direct memory is free. Tracker size unknown until it loads (32 MB in HLA).
+2. Hmd2 loads, Initialize, Open(user) → handle `0xe020000`, but only after re-running the device start. VrTracker2
+   loads on its own; through `PROC_CALL` only the first sysmodule load per process works;
+3. tracker 32 MiB + reprojection 1 + 96 MiB + eyes ≈ 153 MiB, against 253 MiB of free direct memory.
 
-The probe left Hmd2 loaded in that game process, then closed and terminated it.
+Hmd2 stayed loaded in pid 868 (closed and terminated); VrTracker2 stayed loaded in pid 887.
 
 **1. A flat picture in both eyes.**
 - `vr.inc`: init, bus 32, and the present thread copying FG's current output (or the real frame) into both
@@ -165,13 +167,3 @@ The probe left Hmd2 loaded in that game process, then closed and terminated it.
 - **GPU budget at 40 fps** is the unknown the step 2 measurement answers. The fallback is no FG frames in VR:
   reprojection only, 40 stereo pairs/s, about a third of the cost.
 - **Licence:** HLA-PSVR2's present path is GPL-3.0, the same as this project.
-- **Flexible memory for VrTracker2 (step 1 blocker).** Its module needs CPU memory to load; the game has 2 MiB
-  left with FG running. Whether FG's module or the game uses it up is unmeasured. Measure free flexible memory
-  without FG first. Fixes, cheapest first:
-  1. load VrTracker2 from the payload at launch, before the game fills flexible memory (the resident payload's hook
-     runs early);
-  2. cut FG's own flexible use, if it has any;
-  3. raise the process's flexible budget. It is set at process creation, so it would mean patching the
-     process param.
-  A failed load also poisons sysmodule for the rest of the process (`0x805a10ff` on every call), so check free
-  flexible memory before trying.
