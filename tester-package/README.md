@@ -36,29 +36,33 @@ python tools/setup_console.py <console-ip> "<path to your Lossless.dll>"
 
 This checks the DLL version, copies it to `/data/gta6-lsfg/`, and sets the 40 → 120 build's settings.
 
-## Each time you play
+## Playing
+
+Send the payload once; it stays running and sets frame generation up at **every** launch of the game until the
+console restarts. To have it after every boot too, add it to your payload manager's autoload list.
 
 **40 → 120** (`gta6-fg-tester.elf`):
 
-1. Close the game if it is running.
-2. Load your 40 fps patch for the game.
-3. `python tools/send_payload.py <console-ip> gta6-fg-tester.elf`
-4. Launch the game **within about 2 minutes** and play. Frame generation switches on by itself shortly after the
-   game starts drawing its world (the title screen may already count).
+1. Load your 40 fps patch for the game.
+2. `python tools/send_payload.py <console-ip> gta6-fg-tester.elf` (or load it from your payload manager).
+3. Launch the game and play. Frame generation switches on by itself shortly after the game starts drawing its world
+   (the title screen may already count).
 
 **30 → 60** (`gta6-fg-60-tester.elf`):
 
-1. Close the game. Do **not** load the 40 fps patch.
-2. `python tools/send_payload.py <console-ip> gta6-fg-60-tester.elf`
-3. Launch the game within about 2 minutes and play. Frame generation switches on about a minute after the world
-   appears (it prepares its shaders first).
+1. Do **not** load the 40 fps patch.
+2. `python tools/send_payload.py <console-ip> gta6-fg-60-tester.elf` (or load it from your payload manager).
+3. Launch the game and play. Frame generation switches on about a minute after the world appears (it prepares its
+   shaders first).
 
 Rules:
 
-- **Send it before launching, once per launch.** If the game is already running it refuses and does nothing —
-  close the game and start again.
-- **To stop it, quit the game.** The console may then report that the game was closed by the system; that is
-  expected with it loaded.
+- **It only catches a launch it sees from the start.** If the game is already running when you send it, it waits:
+  close the game and launch it again.
+- **One at a time.** A second send says "already running" and does nothing. To switch between the 40 → 120 and
+  30 → 60 builds, restart the console first.
+- **To stop it for a session, quit the game.** The console may then report that the game was closed by the system;
+  that is expected with it loaded.
 - **Do not use rest mode** while playing with it (untested; it will probably close the game).
 
 ## Known limits

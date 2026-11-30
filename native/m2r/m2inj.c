@@ -55,7 +55,9 @@ static unsigned g_nbuf(void) {
 #define BUF_MEM_TYPE 12
 #endif
 #define POLL_MS 30
-#define WAIT_LAUNCH_S 120
+#ifndef WAIT_LAUNCH_S
+#define WAIT_LAUNCH_S 120 /* 0 = no limit (the resident one payload: it waits for every launch) */
+#endif
 #define WAIT_REG_S 90
 
 typedef struct app_info {
@@ -320,7 +322,11 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 }
 
 int main(void) {
+#if WAIT_LAUNCH_S
     out("m2inj: launch-time injector. Close GTA VI, then launch it now. Waiting up to %d s...\n", WAIT_LAUNCH_S);
+#else
+    out("m2inj: launch-time injector, waiting for GTA VI to launch...\n");
+#endif
     raise_rights();
     const uint32_t fw = kernel_get_fw_version();
     g_fw = fw_profile_for(fw);
@@ -333,7 +339,7 @@ int main(void) {
     pid_t hooked = 0;
     uintptr_t data = 0;
     const int iters = WAIT_LAUNCH_S * 1000 / POLL_MS;
-    for (int i = 0; i < iters && !hooked; i++) {
+    for (int i = 0; (!WAIT_LAUNCH_S || i < iters) && !hooked; i++) {
         pid_t pid = find_game();
         const int t = pid > 0 ? try_install(pid, &data) : 0;
         if (t < 0) {
@@ -344,7 +350,7 @@ int main(void) {
             hooked = pid;
         else
             sleep_ms(POLL_MS);
-        if (i % (8000 / POLL_MS) == (8000 / POLL_MS) - 1)
+        if (WAIT_LAUNCH_S && i % (8000 / POLL_MS) == (8000 / POLL_MS) - 1)
             out("...still watching for a fresh GTA VI launch (%ds)\n", (i + 1) * POLL_MS / 1000);
     }
     if (!hooked) {

@@ -1,9 +1,12 @@
 /* gta6fg.c - the one payload (2026-11-29, AI-assisted; HANDOFF item 54): m2inj + wait for the world + m3b3c.
  *
- * Owner flow: close GTA VI, send gta6-fg.elf, launch GTA VI, play. Frame generation comes on by itself once the game
+ * Owner flow: send gta6-fg.elf once (or put it in the payload manager's autoload), launch GTA VI, play. It stays
+ * running and sets frame generation up at every GTA VI launch; frame generation comes on by itself once the game
  * draws its world (~5 s of it), the same moment the two-payload flow used ("in scene, send the module").
+ * One instance: a second send says "already running" and exits (a loopback UDP port as the lock, as pssroff.c).
  *
- *   1. refuse if GTA VI is already running: m2inj must catch the launch, and one module per launch (a second module
+ * Per launch:
+ *   1. wait until no GTA VI is running: m2inj must catch a launch, and one module per launch (a second module
  *      wedges the console, HANDOFF operational rules);
  *   2. m2inj_main (part_m2inj.c = m2inj.c unchanged): hook the launch, append our 4 display buffers;
  *   3. check the combined registration succeeded (reg_shared.expanded) - else stop, nothing loaded;
@@ -11,9 +14,11 @@
  *      calls it only while it draws the world (not in menus or loading, HANDOFF item 53). ~16 calls/s for 5 s in a row
  *      = in the world. Then the slot is put back (mvview checks it holds the original) - the stub stays, unused;
  *   5. m3b3c_main (part_m3b3c.c = m3b3c.c unchanged): load the module into the same pid.
+ *   6. wait for that game to close, then back to 1.
  * Progress: stdout/klog ("gta6-fg:") and /data/gta6-fg-loader.txt.
  */
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -22,6 +27,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
 
@@ -45,7 +51,8 @@ int m3b3c_main(void);
 #define VA_STUB_END LAYOUT_CODE_B_END
 #define VA_ALLOC_DATA ALLOC_VA_SHARED     /* m3b3c's alloc_shared */
 #define VA_COUNT ONE_VA_COUNT             /* the stub's call counter: the last 8 bytes of our data, past both structs */
-#define LOG_PATH "/data/gta6-fg-loader.txt"
+#define LOG_PATH "/data/gta6-fg-loader.txt" /* the current launch's log (cleared at each launch) */
+#define LOCK_PORT 47993                     /* loopback UDP, the one-instance lock (pssroff.c 47992, VI-Patch 47991) */
 #ifndef ONE_60
 #define ONE_60 0 /* build.sh VARIANT=60: the 30->60 Lossless Scaling module (m3b3c.elf 9ee710a7) */
 #endif
@@ -203,6 +210,8 @@ static int set_ptr(pid_t pid, uintptr_t at, uint64_t value) {
 #define ONE_REG_WATCH_S 30 /* how long to keep watching after the module is in */
 #endif
 static uint64_t g_reg_seen = 0;
+static uint64_t g_alloc_shown = 0; /* poll_alloc_log: entries printed so far in this launch */
+static int g_late_shown = 0;
 static void watch_registrations(pid_t pid, uintptr_t base, const char *when) {
     struct reg_shared rs;
     if (rd(pid, base + VA_REG_DATA, &rs, sizeof(rs)) != 0 || rs.magic != REG_MAGIC || rs.seen_calls == g_reg_seen)
@@ -235,22 +244,20 @@ static void watch_registrations(pid_t pid, uintptr_t base, const char *when) {
  * (avail_size / avail_phys are swapped in the struct: see m2inj's dms probe line.) */
 static void poll_alloc_log(pid_t pid, uintptr_t base) {
     static struct reg_shared rs;
-    static uint64_t shown = 0;
-    static int late_shown = 0;
     if (rd(pid, base + VA_REG_DATA, &rs, sizeof(rs)) != 0 || rs.magic != REG_MAGIC)
         return;
     const uint64_t n = rs.h2_n > 64 ? 64 : rs.h2_n;
-    for (; shown < n; shown++) {
-        const struct h2_ent *x = &rs.h2[shown];
+    for (; g_alloc_shown < n; g_alloc_shown++) {
+        const struct h2_ent *x = &rs.h2[g_alloc_shown];
         out("  game alloc #%lu: %lu MiB (%#lx) type %d in [%#lx, %#lx) -> rc %#x phys %#lx; then largest free run "
             "%lu MiB at %#lx (rc %#lx)\n",
-            (unsigned long)shown, (unsigned long)(x->size >> 20), (unsigned long)x->size, (int)x->type,
+            (unsigned long)g_alloc_shown, (unsigned long)(x->size >> 20), (unsigned long)x->size, (int)x->type,
             (unsigned long)x->start, (unsigned long)x->end, (unsigned)x->rc, (unsigned long)x->phys,
             (unsigned long)((uint64_t)x->avail_phys >> 20), (unsigned long)x->avail_size,
             (unsigned long)(uint64_t)x->avail_rc);
     }
-    if (rs.late_done && !late_shown) {
-        late_shown = 1;
+    if (rs.late_done && !g_late_shown) {
+        g_late_shown = 1;
         out("  our late allocation (after the game's big block): module region rc %#lx map %#lx at %#lx; pool rc %#lx "
             "map %#lx at %#lx (%lu MiB, phys %#lx)\n",
             (unsigned long)(uint64_t)rs.mod_alloc_rc, (unsigned long)(uint64_t)rs.mod_map_rc,
@@ -338,53 +345,39 @@ static int wait_for_world(pid_t pid, uintptr_t base) {
     return world;
 }
 
-int main(void) {
-    signal(SIGPIPE, SIG_IGN); /* a dropped 9021 client must not kill us mid-run */
-    (void)unlink(LOG_PATH);
-    out("gta6-fg: one payload (" ONE_NAME ") - catch the launch, wait for the game world, load frame generation\n");
-    raise_rights();
-#if ONE_TESTER
-    if (!tester_dll_ok()) {
-        out("gta6-fg: done\n");
-        return 1;
-    }
-#endif
-    if (find_game() > 0) {
-        out("GTA VI is already running. Close it first, send this again, then launch it (the extra display buffers can "
-            "only be added at launch). Nothing done.\ngta6-fg: done\n");
-        return 1;
-    }
+/* one GTA VI launch, from the launch hook to the module load; "gta6-fg: done" ends each launch's log */
+static void one_launch(void) {
     const int m2 = m2inj_main();
     if (m2 == 2) {
         out("This is not the GTA VI build this was made for, or its code cave is in use (see the game check above): "
             "nothing was written into the game. It needs PPSA38500 v01.002.001 with no cave patches enabled.\n"
             "gta6-fg: done\n");
-        return 1;
+        return;
     }
     if (m2 != 0) {
-        out("the launch hook did not complete (see the m2inj lines). Close the game and send this again.\n"
+        out("the launch hook did not complete (see the m2inj lines). Close the game: the next launch gets another try.\n"
             "gta6-fg: done\n");
-        return 1;
+        return;
     }
     const pid_t pid = find_game();
     const uintptr_t base = pid > 0 ? (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0) : 0;
     struct reg_shared rs;
     if (!base || rd(pid, base + VA_REG_DATA, &rs, sizeof(rs)) != 0 || rs.magic != REG_MAGIC || !rs.expanded) {
         out("the extra display buffers are not registered (pid %d, expanded %lu): frame generation cannot show its "
-            "frames. Close the game and send this again.\ngta6-fg: done\n",
+            "frames. Close the game: the next launch gets another try.\ngta6-fg: done\n",
             (int)pid, (unsigned long)(base ? rs.expanded : 0));
-        return 1;
+        return;
     }
     out("launch hooked: pid %d, %lu display buffers\n", (int)pid, (unsigned long)rs.final_count);
     watch_registrations(pid, base, "at launch"); /* item 62: the first one, as a baseline */
     if (!wait_for_world(pid, base)) {
         out("gta6-fg: done\n");
-        return 1;
+        return;
     }
     if (find_game() != pid) {
-        out("the game restarted (pid changed): its new instance has no extra buffers. Close it, send this again.\n"
-            "gta6-fg: done\n");
-        return 1;
+        out("the game restarted (pid changed) before frame generation loaded: the instance now running has no extra "
+            "buffers. Frame generation comes on from the launch after it.\ngta6-fg: done\n");
+        return;
     }
 #if ONE_CONTROL
     out("CONTROL BUILD: the game reached its world with the launch hook in and none of our memory taken. Watching it "
@@ -394,14 +387,13 @@ int main(void) {
         poll_alloc_log(pid, base);
     }
     out("control: the game is %s\ngta6-fg: done\n", proc_stopped(pid) >= 0 ? "still running" : "gone");
-    return 0;
 #else
     watch_registrations(pid, base, "before the module load");
     if (rd(pid, base + VA_REG_DATA, &rs, sizeof(rs)) != 0 || !rs.expanded) {
         out("the game re-registered its display buffers without ours (registrations %lu): frame generation cannot "
-            "show its frames. Close the game and send this again.\ngta6-fg: done\n",
+            "show its frames. Close the game: the next launch gets another try.\ngta6-fg: done\n",
             (unsigned long)rs.seen_calls);
-        return 1;
+        return;
     }
     const int r = m3b3c_main();
     watch_registrations(pid, base, "during the module load");
@@ -421,6 +413,44 @@ int main(void) {
                 (unsigned long)rs.expand_count);
     }
     out("module loader returned %d\ngta6-fg: done\n", r);
-    return r;
 #endif
+}
+
+int main(void) {
+    signal(SIGPIPE, SIG_IGN); /* a dropped 9021 client must not kill us: we outlive it */
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(LOCK_PORT);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const int lock = socket(AF_INET, SOCK_DGRAM, 0); /* held until we exit */
+    if (lock < 0 || bind(lock, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        printf("gta6-fg: already running - it sets frame generation up at every GTA VI launch. Nothing done.\n"
+               "gta6-fg: done\n");
+        return 0;
+    }
+    raise_rights();
+#if ONE_TESTER
+    if (!tester_dll_ok()) {
+        out("gta6-fg: done\n");
+        return 1;
+    }
+#endif
+    for (int first = 1;; first = 0) {
+        if (find_game() > 0) { /* at start, or the launch just handled: a launch is only catchable from its start */
+            if (first) {
+                printf("gta6-fg: GTA VI is running; frame generation is set up from its next launch\n");
+                fflush(stdout);
+            }
+            while (find_game() > 0)
+                sleep_ms(250);
+        }
+        (void)unlink(LOG_PATH);
+        g_reg_seen = 0;
+        g_alloc_shown = 0;
+        g_late_shown = 0;
+        out("gta6-fg: one payload (" ONE_NAME ") - stays running; catches each launch, waits for the game world, "
+            "loads frame generation\n");
+        one_launch();
+    }
 }

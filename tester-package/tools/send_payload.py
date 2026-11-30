@@ -21,7 +21,7 @@ s = socket.create_connection((a.host, a.port), timeout=10)
 s.sendall(data)
 s.shutdown(socket.SHUT_WR)
 s.settimeout(a.wait)
-print("sent %s (%d bytes). Now launch GTA VI (within ~2 minutes) if it is not starting already." % (a.elf, len(data)))
+print("sent %s (%d bytes). Now launch GTA VI if it is not starting already (it stays running for later launches)." % (a.elf, len(data)))
 buf = b""
 try:
     while True:

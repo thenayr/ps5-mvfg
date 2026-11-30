@@ -772,6 +772,9 @@ dyn_done:
         out("relocations: %d RELATIVE, %d imports resolved, %d failed\n", rel_applied, imp_applied, imp_failed);
         if (imp_failed > 0) {
             out("ABORT: some imports failed to resolve\n");
+#if G6_INPROC_LOAD
+            free(img); /* gta6fg.c stays running across launches */
+#endif
             goto restore;
         }
     }
