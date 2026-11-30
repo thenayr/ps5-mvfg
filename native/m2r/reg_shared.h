@@ -55,18 +55,19 @@
  * (0xe7c54e8..0xe7c8000). VI-Patch (github.com/ZiZc3/VI-Patch, 01.002.001) uses parts of both, so ours fit around
  * its: code 0x8f692e0..0x8f6a5fa (First person, No clothing, Mandy, Vicky, Ultrawide, FOV, Weather fix),
  * 0x8f6b880..0x8f6b992 (Unlock hidden settings), 0x8f6bfa8..0x8f6bff8 (FOV); data 0xe7c7010..0xe7c72c0 (Unlock
- * hidden settings), 0xe7c7f00..0xe7c7f8c (Weather fix, FOV). The game check (native/one/checks.inc) requires both
- * code ranges below to be untouched padding. */
+ * hidden settings), 0xe7c7f00..0xe7c7f8c (Weather fix, FOV). 0x8f6be60..0x8f6bfa8 is left to other patches (167 bytes
+ * of it in use by a local "Prone" patch). The game check (native/one/checks.inc) requires both code ranges below to
+ * be untouched padding. */
 #define LAYOUT_CODE_A 0x8f6a600u     /* the reghook blob (<= 0xf80), then the threadblob's SetFlip hook */
 #define LAYOUT_CODE_A_END 0x8f6b880u
 #define LAYOUT_CODE_B 0x8f6b9a0u     /* the threadblob's thread part, then native/one's world-wait stub */
-#define LAYOUT_CODE_B_END 0x8f6bfa0u
+#define LAYOUT_CODE_B_END 0x8f6be60u
 #define REG_VA_CAVE LAYOUT_CODE_A    /* m2inj writes the reghook blob here */
 #define REG_BLOB_MAX 0xf80u          /* m2r/build.sh checks the blob against it */
 #define TB_VA (REG_VA_CAVE + REG_BLOB_MAX) /* threadblob offset 0: the SetFlip hook (.text.sf) */
 #define TB_SF_MAX (LAYOUT_CODE_A_END - TB_VA) /* 0x300: the SetFlip hook part must end here */
 #define TB_THREAD_OFF (LAYOUT_CODE_B - TB_VA) /* 0x420: .text.thread (m3b2/threadblob.ld places it there) */
-#define ONE_VA_STUB 0x8f6bf80u       /* native/one's 21-byte world-wait stub, after the thread part */
+#define ONE_VA_STUB 0x8f6be40u       /* native/one's 21-byte world-wait stub, after the thread part (<= 0x4a0 bytes) */
 #define LAYOUT_DATA 0xe7c5500u       /* our data: 0xe7c5500..0xe7c7000 */
 #define LAYOUT_DATA_END 0xe7c7000u
 #define MV_VA_PUB LAYOUT_DATA        /* the module's published upscaler inputs (mvview.inc struct mv_pub, 0xd8) */
