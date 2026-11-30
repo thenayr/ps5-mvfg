@@ -837,13 +837,23 @@ dyn_done:
     }
 #endif
 
-    /* ---- permissions: whole-region RWX (data writable AND executable, for the driver's globals) ---- */
+    /* ---- permissions: whole-region RWX (data writable AND executable, for the driver's globals) ----
+     * kernel_mprotect walks the game's vm map from outside while the game keeps mapping memory, and now and then
+     * fails (-1). Once, on 13.60, module_start then ran on the still non-executable region and the game crashed;
+     * the next launch worked. Retry, and never call in on failure. */
     {
-        const int mp = kernel_mprotect(pid, (intptr_t)ldbase, total_size, PROT_READ | PROT_WRITE | PROT_EXEC);
-        out("  mprotect whole region %#lx..%#lx RWX -> %d\n", (unsigned long)ldbase,
-            (unsigned long)(ldbase + total_size), mp);
-        if (mp != 0)
-            out("  WARNING: whole-region mprotect failed\n");
+        int mp = -1, tries = 0;
+        while (mp != 0 && tries < 20) {
+            if (tries++)
+                sleep_ms(50);
+            mp = kernel_mprotect(pid, (intptr_t)ldbase, total_size, PROT_READ | PROT_WRITE | PROT_EXEC);
+        }
+        out("  mprotect whole region %#lx..%#lx RWX -> %d (try %d)\n", (unsigned long)ldbase,
+            (unsigned long)(ldbase + total_size), mp, tries);
+        if (mp != 0) {
+            out("ABORT: could not make the module region executable; frame generation not started\n");
+            goto restore;
+        }
     }
 
 #if RUN_ENTRY
