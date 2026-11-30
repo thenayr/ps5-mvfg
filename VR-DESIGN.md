@@ -1,0 +1,160 @@
+# GTA VI in the PSVR2, in 3D (design, 2026-11-30)
+
+Status: **design.** Nothing is built yet.
+- The headset path inside the game is proven up to `sceHmd2Open`: the 2026-11-29 attempt, `gta6-dump/vr/HANDOFF.md`
+  in the patch-system repo, and the `ps5-pro` skill.
+- That attempt's blocker, GPU memory, is gone (§2).
+
+## 1. Goal
+
+GTA VI's picture in the PSVR2 with real depth, built on what frame generation (FG) already has:
+- the launch hook;
+- the in-game module;
+- the game's depth and motion vectors every frame;
+- the warp that builds the generated frames.
+
+Three steps (§6):
+1. a flat image in both eyes;
+2. stereo from depth;
+3. head tracking, optional.
+
+Without step 3 the result is a large 3D window fixed in the room. You can look around it, and the PSVR2's own
+reprojection keeps it steady when you turn your head. With step 3 your head turns the game's camera.
+
+## 2. What is known (console-verified)
+
+| Fact | Evidence |
+|---|---|
+| libSceHmd2 / libSceVrTracker2 load inside the game: `sceSysmoduleLoadModule(0x12a / 0x12b)`, bases `0x801bc8000` / `0x802160000`, stable across launches | 2026-11-29 attempt |
+| Hmd2 refuses a process that isn't a VR app (`0x8a72001f`) until attribute3 bit `0x400` is set. Fixed then by a 3-byte edit to `/system_data/priv/mms/appinfo.db` (persistent) | 2026-11-29; **whether the edit is still in place is unchecked** |
+| `sceHmd2Initialize` = 0, `GetFieldOfView` = 0 (tangents 1.84 / 0.95 / 1.33 / 1.33), `sceHmd2Open` works with the logged-in user `0x10d57d6e` only | 2026-11-29 |
+| The VR runtime needs ~153 MB of GPU memory: tracker work 32 MB + reprojection work 1 MB + reprojection display 96 MB + eye buffers 24 MB. In-game, the largest free direct-memory block was 1 MB | 2026-11-29 |
+| **FG's own GPU pool has room:** 1254 MiB at `0x20a000000`, type 12, mapped `0x33` (CPU+GPU RW), the same recipe the VR runtime uses. The driver has used **714 MiB**, leaving **~540 MiB** | ps5debug read of the driver's pool state at `module + 0x1d410d8` (`base, bytes, used`), 2026-11-30, FG running |
+| The full present recipe (layer type `0x10` on VideoOut bus 32, per-frame BeginFrame → SetParam → SubmitFlip) with every 13.60 export offset | ported from HLA-PSVR2 (GPL-3.0) into `gta6-dump/vr/vrpresent.c` |
+
+## 3. Where the VR code runs
+
+Inside the FG module, as a new `vr.inc` next to `mvfg.inc`:
+- The module already runs on its own threads in the game's process.
+- It has a Vulkan device whose memory comes from the pool above.
+- It sees every real frame at the flip, with the game's depth and motion vectors snapshotted (MVFG-DESIGN.md §3).
+
+```mermaid
+flowchart LR
+  G[game frame k + depth + motion] -->|snapshot at flip| R[FG ring]
+  R --> S["per eye: scatter with motion·t + disparity(depth)"]
+  S --> V[resolve per eye → side-by-side eye texture]
+  V --> P[VR present thread: BeginFrame → SetParam → SubmitFlip on bus 32]
+  P --> H[Hmd2 reprojection → headset]
+```
+
+- **Memory:** the VR runtime's buffers and the eye textures are ordinary allocations from the pool (§2).
+  - The driver's bump allocator hands them out like anything else, so no new allocator is needed.
+  - Taken right after the FG pipelines, they can't race the frame loop.
+- **Initialisation order:** the module's AGC/Vulkan init comes first. Then Hmd2 init/open, tracker and
+  reprojection init (HLA's "hosted mode": after the host's AGC init), EnableVrMode, VideoOut bus 32, and waiting
+  for VR-port vblanks before the first flip. Hmd2's queue wedges otherwise.
+- **The VR-app bit:**
+  - Preferred: the resident payload sets attribute3 `0x400` on the game's live kernel app record at launch, through
+    the appinfo sysctl that `gta6-dump/inspector/appinfo.c` uses. No file on disk changes.
+  - If Hmd2 still refuses, the appinfo.db edit stays the fallback.
+- **The functions:**
+  - Hmd2 / VrTracker2 by module base + 13.60 offset, after a rodata anchor check, as in HLA.
+  - `sceSysmoduleLoadModule` and the user-service call as module imports.
+- **The TV:**
+  - The game keeps flipping bus 0, so the TV shows its own 40 fps picture at no cost.
+  - In VR mode FG's 4K output for the TV is switched off; the GPU time goes to the eyes instead.
+
+## 4. Stereo from depth
+
+The game renders one camera. Each eye is that picture with every pixel moved sideways by its disparity:
+
+- depth `z` in metres = `0.05 / d` (reversed-Z, MVFG-DESIGN.md §2);
+- focal length in render pixels `f = (rw / 2) / tan(hfov / 2)` (hfov from the game's FOV; §7);
+- disparity `δ(x) = f · b / z(x)` for an eye baseline `b` (63 mm × a world-scale setting, start at 1.0);
+- left eye at `x + δ/2`, right eye at `x − δ/2` (parallel cameras: infinity at zero disparity, as VR expects).
+
+**It is the warp FG already does.** MVFG's scatter (passes 2–3) moves each pixel of frame k to time t by
+`(1−t)·m(x)`, nearest depth winning (`atomicMax` on reversed-Z). For an eye, the target becomes
+`x + (1−t)·m(x) ± δ(x)/2`: one scatter per eye, with motion and parallax in one step.
+
+What FG built for its frames then applies to the eyes too:
+- the depth test decides what's in front;
+- the hole pyramid fills the background that parallax uncovers;
+- the resolve takes colour from whichever real frame shows it.
+
+Every generated frame becomes a stereo pair at no extra design cost.
+
+**HUD:**
+- The display buffer has the HUD burnt in, and the HUD has no depth of its own; it would take the scene's
+  disparity and tear.
+- PR #27's dynamic HUD boxes already find the minimap, compass and prompts. Inside a box, disparity is zero
+  (screen depth).
+- For text over the world, try a fixed small disparity first (it reads as floating in front). Switch the eyes to
+  the HUD-less pre-upscale colour (2560×1440, pre-tonemap) only if needed. That would mean a tonemap of our own.
+
+**Eye resolution:** 2 × 1280×1440 to start (the render width split, so no upscale in x). Raise it once the cost
+is known.
+
+## 5. FG's extra frames in VR (the performance question)
+
+Yes, and they are what makes it comfortable.
+
+- The game renders 40 fps; the PSVR2 runs at 120 Hz (`EnableVrMode(0x2000f)`).
+- **Hmd2's reprojection on its own** re-shows the last frame turned to the newest head pose. That covers head
+  rotation, but anything moving in the world (cars, the game camera following the stick) jumps at 40.
+- **FG frames on top** make the world's motion 120 too. The pipeline already produces 2 generated + 1 real per
+  game frame for the TV; in VR each of those 3 becomes a stereo pair submitted at 120 Hz.
+- Reprojection then only corrects the few milliseconds of head turn since each frame was made.
+
+**Cost:**
+- Today's FG resolves 2 generated frames at 3840×2160 (8.3 MP each).
+- In VR it resolves 3 stereo pairs at 2 × 1280×1440 (3.7 MP each).
+- The real frame becomes a pair too, since it needs parallax.
+- The extra per-eye scatter runs at render resolution.
+- Estimate: about today's FG cost. The TV's 4K output, now dropped, pays for the eyes.
+- To be measured in step 2.
+
+## 6. Steps, each with its check
+
+**0. Probes, no new code** (ps5debug `CMD_PROC_CALL` / read / write on a running game with FG):
+1. read the live kernel app record, or call `sceHmd2Initialize` → 0 or `0x8a72001f` (the VR-app bit);
+2. load Hmd2/VrTracker2, Initialize, Open(user) → handle;
+3. QueryMemory / ReprojectionQuery sizes → memory budget against the pool's free 540 MiB.
+
+Function addresses come from the bases + offsets above. The pool memory comes from bumping the driver's `used`
+field.
+
+**1. A flat picture in both eyes.**
+- `vr.inc`: init, bus 32, and the present thread copying FG's current output (or the real frame) into both
+  halves of the eye texture, with SetParam's FOV tangents set to the game's FOV and a fixed render pose.
+- Check: the picture shows in the headset as a fixed window; the console log shows BeginFrame/SubmitFlip at
+  120 Hz with no queue-full stalls; the TV keeps the game.
+
+**2. Stereo.**
+- Disparity in the scatter per eye (§4), HUD boxes at zero disparity, and a live switch for the baseline
+  (`/data/gta6-fg-vr-ipd`, like the other `/data/gta6-fg-*` switches).
+- Check: depth is visible and correct (near objects in front); no eye swap; holes filled; GPU time per real frame
+  logged against today's FG.
+
+**3. Head tracking (optional).**
+- Find the game camera's rotation with a hardware watchpoint (ps5debug), then hook it to add the HMD's yaw/pitch
+  (from VrTracker2) to the player's camera.
+- Render pose = the head pose used for that frame, so reprojection only corrects the remaining latency.
+- Check: turning your head turns the view 1:1, with no drift after a minute.
+
+## 7. Risks and open questions
+
+- **The game's real FOV.** SetParam's tangents and the disparity both need it. The upscaler input's +0x48 float
+  (0.57 / 1.17) is the suspect (MVFG-DESIGN.md §2); confirm by changing the in-game FOV.
+- **Hmd2 + the game's own VideoOut:** VR mode alongside the game's bus-0 flips is how HLA hosts it, but untested
+  with this game; it could change bus 0's timing (FG's pacing reads it).
+- **Hmd2's queue** wedged in HLA when flipped before VR-port vblanks; the order in §3 follows HLA's fix.
+- **Comfort:**
+  - The game's camera moves on its own (car chase cams, cutscenes); in a fixed window that's fine.
+  - With head tracking it can cause motion sickness; keep step 3 optional.
+- **Disocclusion:** parallax uncovers less than camera motion at 40 fps (a few pixels at 63 mm except very near
+  objects), but the player's own head and hands in first person sit very close; cap δ.
+- **GPU budget at 40 fps** is the unknown the step 2 measurement answers. The fallback is no FG frames in VR:
+  reprojection only, 40 stereo pairs/s, about a third of the cost.
+- **Licence:** HLA-PSVR2's present path is GPL-3.0, the same as this project.
