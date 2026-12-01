@@ -1503,6 +1503,19 @@ static void vr_warp_table(float *out, uint32_t n, double lo, double hi, double s
         out[i] = (float)w;
     }
 }
+/* the detail straight ahead against a rectilinear eye: dw/du at the straight-ahead point's stored position (Ghost-VR's
+ * warp_centre_gain takes du/dw at tan = 0, exact at strength 1 only: 1.81x for 1.79x at 1.3) */
+static double vr_warp_gain(double lo, double hi, double s)
+{
+    const double u = lo / (lo + hi);
+    double w = u;
+    for (int k = 0; k < 20; k++)
+    {
+        const double step = (vr_warp_u(w, lo, hi, s) - u) / vr_warp_du(w, lo, hi, s);
+        w = w - step < 0.0 ? 0.0 : w - step > 1.0 ? 1.0 : w - step;
+    }
+    return 1.0 / vr_warp_du(w, lo, hi, s);
+}
 /* all four tables at strength s, the headset's tangents: across, the left eye's temple first and the right eye's
  * nose (vrstereo.comp left_t); down, the top first */
 static void vr_warp_fill(float s)
@@ -1642,10 +1655,8 @@ static bool vr_output_start(void)
         if (g_vr_warp_on)
         {
             vr_warp_fill(g_vr_warp);
-            const double t0 = atan((double)g_vr_fov[0]), t1 = atan((double)g_vr_fov[1]);
-            const double t2 = atan((double)g_vr_fov[2]), t3 = atan((double)g_vr_fov[3]);
-            const double ga = 1.0 / (1.0 - g_vr_warp + g_vr_warp * (t0 + t1) / ((double)g_vr_fov[0] + g_vr_fov[1]));
-            const double gd = 1.0 / (1.0 - g_vr_warp + g_vr_warp * (t2 + t3) / ((double)g_vr_fov[2] + g_vr_fov[3]));
+            const double ga = vr_warp_gain(g_vr_fov[0], g_vr_fov[1], g_vr_warp);
+            const double gd = vr_warp_gain(g_vr_fov[2], g_vr_fov[3], g_vr_warp);
             flog(VR_LOG, "output: lens-matched eye images, strength %.2f: %.2fx the detail across, %.2fx down in the middle\n",
                  (double)g_vr_warp, ga, gd);
         }

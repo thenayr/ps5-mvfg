@@ -286,7 +286,9 @@ images at any head angle, scale feels true in first person).
     24.7; 1.3 29.0 → 20.5; 1.5 32.2 → 18.4; 2.0 32.2 → 12.8 at 40°. The panel shows ~22 straight ahead (Ghost-VR's
     measurement); GTA's 4K picture holds ~21 at the patched 84° on-foot FOV, its 1296p rendering ~12.6.
   - Console 2026-12-05: 1.0 "can't tell", **1.3 "sharper"** than rectilinear. Past 1.3 nothing is left to gain in
-    the middle; the remaining limit is GTA's own detail (render size, FOV: VI-Patch "First person FOV (VR 70)").
+    the middle; the remaining limit is GTA's own detail. VI-Patch "First person FOV (VR 70)" (on foot 54° x1.296 =
+    70° instead of 84°: the window 102° wide instead of 116°, GTA's 1296p ~16.2 px/degree straight ahead instead of
+    ~12.6) was "clearly sharper", the smaller window "fine".
   - The frame is read through Catmull-Rom (9 bilinear taps) where an eye pixel spans up to 1.5 frame px, the mean of 4
     bilinear taps over the footprint where it spans more (the squeezed edges; one tap would shimmer). Bilinear,
     resampled again by Hmd2, softened the frame twice; `/data/gta6-fg-vr-bilinear` (live) brings it back.
