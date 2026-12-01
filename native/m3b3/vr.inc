@@ -50,6 +50,14 @@ extern "C" int32_t sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, 
 #define VR_WHITE_DEFAULT 200.0f
 #define VR_GAMMA_FLAG "/data/gta6-fg-vr-gamma" /* the eye images' gamma: > 1 lifts dark areas (dusk), 1 .. 2.5, live */
 #define VR_GAMMA_DEFAULT 1.0f
+/* lens-matched eye images (Hmd2's lookup tables, vr_warp_fill): 0 (rectilinear) .. 1.5. Whether Hmd2 gets the tables
+ * is read when the output starts (the VR flag off/on: 0 then leaves them out); the strength is live. Console
+ * 2026-12-05 at 1.35x eyes: 1.0 "can't tell", 1.3 "sharper" than rectilinear; past 1.3 the middle passes both the
+ * panel's ~22 px/degree and GTA's 4K picture's (~21 at 84 degrees), and 20-50 degrees out loses */
+#define VR_WARP_FLAG "/data/gta6-fg-vr-warp"
+#define VR_WARP_DEFAULT 1.3f
+#define VR_WARP_TAB 16384u /* floats a table (Hmd2 wants at least the eye's width or height) */
+#define VR_BILINEAR_FLAG "/data/gta6-fg-vr-bilinear" /* exists: the frame read bilinear (else Catmull-Rom), live */
 #define VR_CAP_FLAG "/data/gta6-fg-vr-cap" /* the largest disparity, eye px, live */
 #define VR_CAP_DEFAULT 96.0f /* ~4.6 degrees at 95 wide: nearer than ~0.6 m reads as 0.6 m */
 #define VR_STEADY_FLAG "/data/gta6-fg-vr-steady" /* this frame's share of the steadied stereo depth, live */
@@ -230,6 +238,8 @@ static volatile float g_vr_sharp = VR_SHARP_DEFAULT;
 static volatile bool g_vr_10bit = true; /* the eye layers' T# FORMAT 50, vrstereo.comp flags bit 2; set at output start */
 static volatile float g_vr_white = VR_WHITE_DEFAULT;
 static volatile float g_vr_gamma = VR_GAMMA_DEFAULT;
+static volatile bool g_vr_fine = true;  /* Catmull-Rom reads of the frame (VR_BILINEAR_FLAG), vrstereo.comp flags bit 4 */
+static volatile float g_vr_warp = 0.0f; /* the lens matching the pass draws with and the tables hold, flags bits 16-23 */
 static volatile float g_vr_cap = VR_CAP_DEFAULT;
 static volatile float g_vr_steady = VR_STEADY_DEFAULT; /* VR_STEADY_FLAG (mvfg.comp PASS 1); 1 = off */
 static volatile uint32_t g_vr_hold = VR_HOLD_DEFAULT;  /* VR_HOLD_FLAG (mvfg.comp PASS 1); 0 = off */
@@ -276,6 +286,9 @@ static VkDescriptorSet g_vr_st_real[3] = {};   /* [frame count % 3] */
 static uint8_t *g_vr_eye = nullptr;            /* the buffer's mapping = its GPU address */
 static VkBuffer g_vr_land = VK_NULL_HANDLE;    /* phase 0's marks, one uint per window cell of each eye */
 static VkImageView g_vr_dmap = VK_NULL_HANDLE; /* phase 0's disparity per depth texel, read by phase 1 */
+static float *g_vr_warp_tab = nullptr; /* Hmd2's tables: left across, left down, right across, right down, VR_WARP_TAB
+                                        * floats apart; the mapping = the GPU address */
+static bool g_vr_warp_on = false;      /* the eye layers were registered with the tables (vr_output_start) */
 /* runtime eye geometry, computed once at stereo init from VR_EYE_SCALE_FLAG (vr_compute_eye_geom); the source frame
  * (TV buffers, VideoOut attribute, flat layer) stays VR_FRAME_W x VR_FRAME_H whatever the scale */
 static float g_vr_eye_scale = 1.0f;
@@ -746,6 +759,28 @@ static void vr_stereo_init(VkDevice device, VmaAllocator allocator)
         g_vr_dmap = fg_image(device, allocator, FG_RW, FG_RH, VK_FORMAT_R32_SFLOAT);
         ok = g_vr_dmap != VK_NULL_HANDLE;
     }
+    /* Hmd2's lookup tables for lens-matched eye images (vr_warp_fill), filled when the output starts */
+    if (ok)
+    {
+        VkBufferCreateInfo tbci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        tbci.size = 4u * VR_WARP_TAB * sizeof(float);
+        tbci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        VmaAllocationCreateInfo taci = {};
+        taci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+        taci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        VkBuffer tab = VK_NULL_HANDLE;
+        VmaAllocation tab_alloc = VK_NULL_HANDLE;
+        VmaAllocationInfo tinfo = {};
+        if (vmaCreateBuffer(allocator, &tbci, &taci, &tab, &tab_alloc, &tinfo) == VK_SUCCESS)
+        {
+            if (tinfo.pMappedData && ((uintptr_t)tinfo.pMappedData & 0xffu) == 0)
+                g_vr_warp_tab = (float *)tinfo.pMappedData;
+            else
+                vmaDestroyBuffer(allocator, tab, tab_alloc);
+        }
+        if (!g_vr_warp_tab)
+            flog(VR_LOG, "stereo: no memory for the lens-matching tables: rectilinear eye images only\n");
+    }
     VkDescriptorPool pool = VK_NULL_HANDLE;
     if (ok)
     {
@@ -1191,7 +1226,8 @@ static bool vr_record_begin(uint64_t seq)
     /* the largest disparity is in eye pixels of the scale-1 eye (1920 wide): the same angle at any eye scale */
     pc.cap = g_vr_cap * (float)g_vr_eye_w / 1920.0f;
     pc.flags = (g_fg_hdr ? 1u : 0u) | (g_fg_hud_mask ? 2u : 0u) | (g_vr_10bit ? 4u : 0u) | (g_vr_fill_mirror ? 8u : 0u) |
-               ((uint32_t)((g_vr_gamma - 1.0f) * 100.0f + 0.5f) << 8);
+               (g_vr_fine ? 16u : 0u) | ((uint32_t)((g_vr_gamma - 1.0f) * 100.0f + 0.5f) << 8) |
+               ((uint32_t)(g_vr_warp * 100.0f + 0.5f) << 16);
     pc.tw = tw;
     pc.fov[0] = g_vr_fov[0];
     pc.fov[1] = g_vr_fov[1];
@@ -1430,6 +1466,69 @@ static int vr_init(void)
     return prc == 0 ? VR_READY : VR_FAILED;
 }
 
+/* Lens-matched eye images (Ghost-VR's "output warp", its warp.h): Hmd2 undoes a warp with per-eye 1D lookup tables,
+ * libSceHmd2's "Fsr1dLut" (the registered layer's fsrEn, +0x44), which Horizon Call of the Mountain fills every frame.
+ * For each panel pixel Hmd2 works out the eye's rectilinear position u (0..1 across the eye's field of view; one
+ * table across, one down), reads the table there and samples the stored image at that position instead. So the pass
+ * may store an eye with its pixels spread evenly over angle instead of over tangent: a rectilinear eye over PS VR2's
+ * field spends most of its pixels at the edges, where the panel shows few, and too few straight ahead. Strength s
+ * blends the two (0 = rectilinear); at 1 the middle holds 1.52x the detail across, 1.44x down, in the same memory.
+ * One axis: lo, hi = the tangents of its two edges, position 0 at lo. vrstereo.comp warp_u is the same formula. */
+static double vr_warp_u(double w, double lo, double hi, double s)
+{
+    const double t0 = atan(lo), t1 = atan(hi);
+    return (1.0 - s) * w + s * (tan(-t0 + w * (t0 + t1)) + lo) / (lo + hi);
+}
+/* du/dw: the rectilinear positions one stored one spans */
+static double vr_warp_du(double w, double lo, double hi, double s)
+{
+    const double t0 = atan(lo), t1 = atan(hi), t = tan(-t0 + w * (t0 + t1));
+    return (1.0 - s) + s * (t0 + t1) * (1.0 + t * t) / (lo + hi);
+}
+/* the table Hmd2 reads: entry i = the stored position of rectilinear position (i + 0.5) / n, u(w) inverted by Newton
+ * steps from the entry before (u rises with w for s up to ~2.9) */
+static void vr_warp_table(float *out, uint32_t n, double lo, double hi, double s)
+{
+    double w = 0.5 / n;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const double u = (i + 0.5) / n;
+        for (int k = 0; k < 8; k++)
+        {
+            const double step = (vr_warp_u(w, lo, hi, s) - u) / vr_warp_du(w, lo, hi, s);
+            w = w - step < 0.0 ? 0.0 : w - step > 1.0 ? 1.0 : w - step;
+            if (fabs(step) < 1e-9)
+                break;
+        }
+        out[i] = (float)w;
+    }
+}
+/* all four tables at strength s, the headset's tangents: across, the left eye's temple first and the right eye's
+ * nose (vrstereo.comp left_t); down, the top first */
+static void vr_warp_fill(float s)
+{
+    const uint32_t n[2] = {g_vr_eye_w, g_vr_eye_h};
+    for (int e = 0; e < 2; e++)
+        for (int axis = 0; axis < 2; axis++)
+        {
+            const double lo = axis ? g_vr_fov[2] : e ? g_vr_fov[1] : g_vr_fov[0];
+            const double hi = axis ? g_vr_fov[3] : e ? g_vr_fov[0] : g_vr_fov[1];
+            float *const t = g_vr_warp_tab + (size_t)(e * 2 + axis) * VR_WARP_TAB;
+            vr_warp_table(t, n[axis], lo, hi, (double)s);
+            ps5vk_flush_cpu_cache(t, n[axis] * sizeof(float));
+        }
+}
+/* a table's T#: 1D 32_FLOAT, word for word as Horizon Call of the Mountain's (Ghost-VR psvr2.c tsharp_table) */
+static void vr_tsharp_table(uint32_t *o, uint64_t gpu, uint32_t n)
+{
+    memset(o, 0, 32);
+    o[0] = (uint32_t)(gpu >> 8);
+    o[1] = (uint32_t)(gpu >> 40) | (22u << 20) | (((n - 1u) & 3u) << 30);
+    o[2] = ((n - 1u) >> 2) & 0xfffu;
+    o[3] = 4u | (8u << 28);
+    o[5] = 0x00700000u;
+}
+
 /* the words ps5vk writes for an image (ps5vk_draw.c ps5vk_write_image_descriptor): 2D, one level, FORMAT `fmt` (gfx10:
  * 56 8_8_8_8_UNORM, 50 2_10_10_10_UNORM, driver/ps5vk_image.c); tiled = the colour target's SW_MODE 27 (64KB_R_X),
  * else linear (rows of w texels: w a multiple of 64) */
@@ -1533,6 +1632,26 @@ static bool vr_output_start(void)
      * here, with the pass's packing (vrstereo.comp flags bit 2). 10-bit: smoother gradients, the same colours */
     g_vr_10bit = stat(VR_8BIT_FLAG, &st) != 0;
     flog(VR_LOG, "output: eye layers %s\n", g_vr_10bit ? "10-bit (2:10:10:10)" : "8-bit (VR_8BIT_FLAG)");
+    /* lens-matched eye images: Hmd2 takes the tables with the registration too, so whether it has them is decided
+     * here; the strength stays live (vr_poll_flag refills the tables) */
+    {
+        const float wf = vr_read_number(VR_WARP_FLAG, VR_WARP_DEFAULT, 0.0f, 1.5f);
+        const float warp = wf < 0.0f ? VR_WARP_DEFAULT : wf;
+        g_vr_warp_on = g_vr_warp_tab && g_vr_eye && warp > 0.0f;
+        g_vr_warp = g_vr_warp_on ? warp : 0.0f;
+        if (g_vr_warp_on)
+        {
+            vr_warp_fill(g_vr_warp);
+            const double t0 = atan((double)g_vr_fov[0]), t1 = atan((double)g_vr_fov[1]);
+            const double t2 = atan((double)g_vr_fov[2]), t3 = atan((double)g_vr_fov[3]);
+            const double ga = 1.0 / (1.0 - g_vr_warp + g_vr_warp * (t0 + t1) / ((double)g_vr_fov[0] + g_vr_fov[1]));
+            const double gd = 1.0 / (1.0 - g_vr_warp + g_vr_warp * (t2 + t3) / ((double)g_vr_fov[2] + g_vr_fov[3]));
+            flog(VR_LOG, "output: lens-matched eye images, strength %.2f: %.2fx the detail across, %.2fx down in the middle\n",
+                 (double)g_vr_warp, ga, gd);
+        }
+        else
+            flog(VR_LOG, "output: rectilinear eye images (VR_WARP_FLAG)\n");
+    }
     g_vr_hz = vr_read_number(VR_HZ_FLAG, 90.0f, 90.0f, 120.0f) >= 119.0f ? 120u : 90u;
     const uint64_t vr_mode = g_vr_hz == 120u ? VR_MODE_120HZ : VR_MODE_90HZ;
     vr_av_gate(false); /* without it EnableVrMode is refused (0x80290019) and the headset stays cinematic */
@@ -1562,6 +1681,15 @@ static bool vr_output_start(void)
         const uint32_t fmt = eye && g_vr_10bit ? VR_FMT_10 : VR_FMT_8;
         vr_tsharp((uint32_t *)(g_vr_layer[b] + 0x04), gpu, tw_tex, th_tex, !eye, swap_rb, fmt);
         vr_tsharp((uint32_t *)(g_vr_layer[b] + 0x24), gpu, tw_tex, th_tex, !eye, swap_rb, fmt);
+        if (eye && g_vr_warp_on)
+        {
+            const uint32_t n[2] = {g_vr_eye_w, g_vr_eye_h};
+            for (int e = 0; e < 2; e++)
+                for (int axis = 0; axis < 2; axis++)
+                    vr_tsharp_table((uint32_t *)(g_vr_layer[b] + 0x48 + e * 0x60 + axis * 0x20),
+                                    (uint64_t)(uintptr_t)(g_vr_warp_tab + (size_t)(e * 2 + axis) * VR_WARP_TAB), n[axis]);
+            g_vr_layer[b][0x44] = 1; /* fsrEn */
+        }
         g_vr_sets[b].layers = g_vr_layer[b];
         g_vr_sets[b].count = 1;
         g_vr_bufs[b].data = &g_vr_sets[b];
@@ -2104,6 +2232,26 @@ static bool vr_poll_flag(void)
     {
         g_vr_gamma = gv;
         flog(VR_LOG, "stereo: gamma %.2f\n", (double)gv);
+    }
+    if (g_vr_warp_on)
+    {
+        const float wn = vr_read_number(VR_WARP_FLAG, VR_WARP_DEFAULT, 0.0f, 1.5f);
+        const float wv = wn < 0.0f ? VR_WARP_DEFAULT : wn;
+        if (wv != g_vr_warp)
+        {
+            vr_warp_fill(wv);
+            g_vr_warp = wv;
+            flog(VR_LOG, "stereo: lens matching %.2f\n", (double)wv);
+        }
+    }
+    {
+        struct stat bst;
+        const bool fine = stat(VR_BILINEAR_FLAG, &bst) != 0;
+        if (fine != g_vr_fine)
+        {
+            g_vr_fine = fine;
+            flog(VR_LOG, "stereo: frame read %s\n", fine ? "Catmull-Rom" : "bilinear (VR_BILINEAR_FLAG)");
+        }
     }
     const float sn = vr_read_number(VR_STEADY_FLAG, VR_STEADY_DEFAULT, 0.02f, 1.0f);
     const float sv = sn < 0.0f ? VR_STEADY_DEFAULT : sn;

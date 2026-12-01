@@ -43,7 +43,8 @@ layout(push_constant) uniform PC
     float cap;    // largest disparity, eye px
     uint flags;   // bit 0: the frame holds packed 2:10:10:10 words (HDR output); bit 1: HUD boxes on; bit 2: the eye
                   // layer is 2:10:10:10 UNORM (else 8:8:8:8); bit 3: holes mirror the background (else blur it);
-                  // bits 8-15: the eye images' gamma - 1, hundredths (0 = as the game shows it)
+                  // bit 4: the frame read Catmull-Rom (else bilinear); bits 8-15: the eye images' gamma - 1,
+                  // hundredths (0 = as the game shows it); bits 16-23: lens matching, hundredths (0 = rectilinear)
     uint phase;   // 0: mark where each depth texel lands; 1: the eye pair
     float tw;     // the window's half-width tangent (16:9)
     float out_l, in_l, out_r, in_r, top, bottom; // the headset's tangents per eye: temple, nose, up, down
@@ -136,6 +137,54 @@ vec4 frame_at(vec2 q)
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
+// the frame at 4K position q through a Catmull-Rom filter, 9 bilinear taps (the weights of each pair folded into one
+// tap between them); clamped, as the filter overshoots at edges
+vec4 catmull_rom(vec2 q)
+{
+    const vec2 size = vec2(textureSize(src, 0));
+    const vec2 p = q - 0.5;
+    const vec2 tc = floor(p) + 0.5, f = p - floor(p);
+    const vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    const vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    const vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    const vec2 w12 = w1 + w2;
+    const vec2 a = (tc - 1.0) / size, b = (tc + w2 / w12) / size, d = (tc + 2.0) / size;
+    vec4 r = (textureLod(src, vec2(a.x, a.y), 0.0) * w0.x + textureLod(src, vec2(b.x, a.y), 0.0) * w12.x +
+              textureLod(src, vec2(d.x, a.y), 0.0) * w3.x) * w0.y;
+    r += (textureLod(src, vec2(a.x, b.y), 0.0) * w0.x + textureLod(src, vec2(b.x, b.y), 0.0) * w12.x +
+          textureLod(src, vec2(d.x, b.y), 0.0) * w3.x) * w12.y;
+    r += (textureLod(src, vec2(a.x, d.y), 0.0) * w0.x + textureLod(src, vec2(b.x, d.y), 0.0) * w12.x +
+          textureLod(src, vec2(d.x, d.y), 0.0) * w3.x) * w3.y;
+    return clamp(r, 0.0, 1.0);
+}
+
+// the frame at q for an eye pixel spanning spp frame px. Where it spans many (lens matching squeezes the edges) the
+// mean of 4 bilinear taps over its footprint, as one tap would shimmer; else Catmull-Rom (bit 4): bilinear blurred the
+// frame once more before Hmd2's own resampling, and lens matching enlarges the middle
+vec4 frame_fine(vec2 q, vec2 spp)
+{
+    if (max(spp.x, spp.y) > 1.5)
+    {
+        const vec2 d = 0.25 * spp;
+        return 0.25 * (frame_at(q - d) + frame_at(q + vec2(d.x, -d.y)) + frame_at(q + vec2(-d.x, d.y)) + frame_at(q + d));
+    }
+    return (pc.flags & 17u) == 16u ? catmull_rom(q) : frame_at(q); // HDR words are unpacked by hand: bilinear
+}
+
+// lens-matched eye images (vr.inc vr_warp_fill, Hmd2's lookup tables): stored position w (0..1 along an axis) -> the
+// rectilinear one, and the rectilinear positions one stored one spans; lo, hi = the axis's edge tangents, s strength
+float warp_u(float w, float lo, float hi, float s)
+{
+    const float t0 = atan(lo), t1 = atan(hi);
+    return mix(w, (tan(-t0 + w * (t0 + t1)) + lo) / (lo + hi), s);
+}
+float warp_du(float w, float lo, float hi, float s)
+{
+    const float t0 = atan(lo), t1 = atan(hi), t = tan(-t0 + w * (t0 + t1));
+    return mix(1.0, (t0 + t1) * (1.0 + t * t) / (lo + hi), s);
+}
+
 // HDR output: the frame holds BT.2020 colours in PQ (SMPTE ST 2084) code values, the headset's layer is SDR (the SDR
 // output's bytes show right as they are). Passed through, PQ read as SDR gamma: grey blacks, flat contrast and pale
 // colours ("washed out", console 2026-12-01). So: PQ to nits, pc.white nits = white, BT.2020 to BT.709, the
@@ -214,10 +263,14 @@ void main()
     const float sy2e = float(eh()) / float(SRC_H); // source row -> eye row (land)
     const float s = e == 0 ? -1.0 : 1.0;
     // this eye pixel's ray in the head's frame: the image spans [-left, right] x [top, -bottom] in tangents, the left
-    // eye's left edge its temple, the right eye's its nose
+    // eye's left edge its temple, the right eye's its nose. Lens matching stores pixel w at rectilinear position wu
+    // (Hmd2 looks it up in the tables), and one stored pixel spans wfp rectilinear ones
     const float left_t = e == 0 ? pc.out_l : pc.in_r, right_t = e == 0 ? pc.in_l : pc.out_r;
-    const vec3 ray = vec3(-left_t + (float(ox) + 0.5) / float(ew()) * (left_t + right_t),
-                          pc.top - (float(o.y) + 0.5) / float(eh()) * (pc.top + pc.bottom), -1.0);
+    const float ws = float((pc.flags >> 16u) & 0xffu) * 0.01;
+    const vec2 w0 = vec2((float(ox) + 0.5) / float(ew()), (float(o.y) + 0.5) / float(eh()));
+    const vec2 wu = ws > 0.0 ? vec2(warp_u(w0.x, left_t, right_t, ws), warp_u(w0.y, pc.top, pc.bottom, ws)) : w0;
+    const vec2 wfp = ws > 0.0 ? vec2(warp_du(w0.x, left_t, right_t, ws), warp_du(w0.y, pc.top, pc.bottom, ws)) : vec2(1.0);
+    const vec3 ray = vec3(-left_t + wu.x * (left_t + right_t), pc.top - wu.y * (pc.top + pc.bottom), -1.0);
     const vec3 wr = vec3(dot(vec3(pc.rot[0], pc.rot[1], pc.rot[2]), ray), dot(vec3(pc.rot[3], pc.rot[4], pc.rot[5]), ray),
                          dot(vec3(pc.rot[6], pc.rot[7], pc.rot[8]), ray));
     const float th = pc.tw * 0.5625;
@@ -342,15 +395,15 @@ void main()
     }
     else
     {
-        c = frame_at(q);
+        // the frame px one stored eye pixel spans here: the window's middle's, times the lens matching's stretch
+        const vec2 spp = wfp * vec2(float(SRC_W) / (2.0 * pc.tw) / (float(ew()) / (left_t + right_t)),
+                                    float(SRC_H) / (2.0 * th) / (float(eh()) / (pc.top + pc.bottom)));
+        c = frame_fine(q, spp);
         if (pc.sharp > 0.0)
         {
             // AMD's contrast-adaptive sharpening (FidelityFX CAS, its light form): the neighbours one eye pixel away
-            // in the frame (frame px per eye px near the middle of the view), weighted by the room the local contrast
-            // leaves
-            const float th2 = pc.tw * 0.5625;
-            const vec2 step = max(vec2(1.0), vec2(float(SRC_W) / (2.0 * pc.tw) / (float(ew()) / (left_t + right_t)),
-                                                  float(SRC_H) / (2.0 * th2) / (float(eh()) / (pc.top + pc.bottom))));
+            // in the frame, weighted by the room the local contrast leaves
+            const vec2 step = max(vec2(1.0), spp);
             const vec3 n = frame_at(q - vec2(0.0, step.y)).rgb, so = frame_at(q + vec2(0.0, step.y)).rgb;
             const vec3 we = frame_at(q - vec2(step.x, 0.0)).rgb, ea = frame_at(q + vec2(step.x, 0.0)).rgb;
             const vec3 mn = min(c.rgb, min(min(n, so), min(we, ea)));

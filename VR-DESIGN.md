@@ -275,9 +275,22 @@ images at any head angle, scale feels true in first person).
   raises the darks at the end of the pass (`pow(c, 1/g)`, black and white kept; pc.flags bits 8-15 = g − 1 in
   hundredths). GTA's HDR output is the other source: the pass tone-maps PQ to the panel's SDR with `-vr-white`, and
   PQ keeps finer steps in the darks than 8-bit SDR.
-- **No foveation in Hmd2:** layers are sampled uniformly in tangent space; up to 5 layers per SetParam, and the only
-  pointer in a layer (`+0xd8`) is the multilayer depth aid. Gaze is readable (`sceHmd2GazeGetResult` `+0x35510`)
-  but unused by Hmd2. A narrow high-density inset layer over a full-FOV one is the untested option.
+- **Lens-matched eye images (Hmd2's lookup tables; an earlier note here said Hmd2 had no foveation: wrong).** From
+  Ghost-VR (`ps5xr/runtime/src/warp.h`, `psvr2.c` `warp_layer`): the registered layer's `+0x44` (fsrEn, libSceHmd2's
+  "Fsr1dLut") and per eye from `+0x48` (`0x60` apart) two 1D 32_FLOAT T#s, across then down, as Horizon Call of the
+  Mountain fills them. For each panel pixel Hmd2 looks the eye's rectilinear position (0..1) up and samples the stored
+  image there, so the pass stores the eyes spread over angle instead of tangent (`/data/gta6-fg-vr-warp`, default 1.3,
+  0..1.5; whether Hmd2 gets the tables is read at output start, the strength live: the VR thread refills them by
+  Newton steps). Same memory, same Hmd2 cost. Our GPU block went 5.9 → 7.1 ms with the Catmull-Rom read below.
+  - Pixels per degree at 1.35x eyes, straight ahead → 60° to the temple: rectilinear 16.2 → 64.9; strength 1 a flat
+    24.7; 1.3 29.0 → 20.5; 1.5 32.2 → 18.4; 2.0 32.2 → 12.8 at 40°. The panel shows ~22 straight ahead (Ghost-VR's
+    measurement); GTA's 4K picture holds ~21 at the patched 84° on-foot FOV, its 1296p rendering ~12.6.
+  - Console 2026-12-05: 1.0 "can't tell", **1.3 "sharper"** than rectilinear. Past 1.3 nothing is left to gain in
+    the middle; the remaining limit is GTA's own detail (render size, FOV: VI-Patch "First person FOV (VR 70)").
+  - The frame is read through Catmull-Rom (9 bilinear taps) where an eye pixel spans up to 1.5 frame px, the mean of 4
+    bilinear taps over the footprint where it spans more (the squeezed edges; one tap would shimmer). Bilinear,
+    resampled again by Hmd2, softened the frame twice; `/data/gta6-fg-vr-bilinear` (live) brings it back.
+  - Up to 5 layers per SetParam; gaze is readable (`sceHmd2GazeGetResult` `+0x35510`) but unused by Hmd2.
 
 **3. Head tracking (optional).** Runs: `/data/gta6-fg-vr-head` (live) turns GTA's camera with the head.
 - Find the game camera's rotation with a hardware watchpoint (ps5debug), then hook it to add the HMD's yaw/pitch
