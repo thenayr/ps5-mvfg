@@ -44,7 +44,8 @@ layout(push_constant) uniform PC
     uint flags;   // bit 0: the frame holds packed 2:10:10:10 words (HDR output); bit 1: HUD boxes on; bit 2: the eye
                   // layer is 2:10:10:10 UNORM (else 8:8:8:8); bit 3: holes mirror the background (else blur it);
                   // bit 4: the frame read Catmull-Rom (else bilinear); bits 8-15: the eye images' gamma - 1,
-                  // hundredths (0 = as the game shows it); bits 16-23: lens matching, hundredths (0 = rectilinear)
+                  // hundredths (0 = as the game shows it); bits 16-23: lens matching, hundredths (0 = rectilinear);
+                  // bits 24-31: the window's edges fade to black over this many tenths of a degree
     uint phase;   // 0: mark where each depth texel lands; 1: the eye pair
     float tw;     // the window's half-width tangent (16:9)
     float out_l, in_l, out_r, in_r, top, bottom; // the headset's tangents per eye: temple, nose, up, down
@@ -280,6 +281,12 @@ void main()
         eye.w[pc.slot * SLOT_WORDS + word] = black_px(); // beside the window, or behind
         return;
     }
+    // the window's edges fade to black over the last (flags bits 24-31) tenths of a degree: an edge is where GTA's
+    // camera looked some frames ago, and a hard one swimming against the head's motion catches the eye
+    const float fade = radians(float(pc.flags >> 24u) * 0.1);
+    const float edge = fade > 0.0 ? smoothstep(0.0, fade, atan(pc.tw) - atan(abs(t.x))) *
+                                        smoothstep(0.0, fade, atan(th) - atan(abs(t.y)))
+                                  : 1.0;
     // where this eye pixel looks into the window with no disparity: eye px (half 4K px) and 4K rows
     const vec2 f = (t / vec2(pc.tw, th) + 1.0) * 0.5 * vec2(float(SRC_W), float(SRC_H));
     const float ex = f.x * s2e;
@@ -420,5 +427,6 @@ void main()
     const uint lift = (pc.flags >> 8u) & 0xffu;
     if (lift != 0u)
         c.rgb = pow(max(c.rgb, vec3(0.0)), vec3(1.0 / (1.0 + float(lift) * 0.01)));
+    c.rgb *= edge;
     eye.w[pc.slot * SLOT_WORDS + word] = eye_px(c);
 }

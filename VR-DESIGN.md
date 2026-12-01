@@ -344,6 +344,26 @@ images at any head angle, scale feels true in first person).
     1 → 0 at its four readers; with PSSR off the settings struct at `*(*(0xe76f510)+8)` holds `+0xc6c` = 1) put
     shimmering squares over the whole picture (in flat too; gone with it off): removed. Patch state is checked in the
     game's memory with the read-only inspector (the 1296p site was found unpatched once: 2560×1440 renders).
+  - *1440p (2026-12-05, FOV 70, lens matching 1.3):* "sharper" than 1296p, judder in heavy areas only. Against the
+    same session at 1296p: Hmd2 catch-ups 0 → 1.31/s (any in 0.4% → 5.6% of seconds), GPU wait mean 6.1 → 6.8 ms
+    but p99 7.9 → 16.4. Above 1440p our generator and stereo buffers (`FG_RW` × `FG_RH`, 2560×1440) would read
+    only a corner of GTA's depth and motion (mvfg.inc clamps the size); GTA's own size is one constant (0.6667 at
+    `0xa07b9ec`, read by the code at `0x066eadc0`).
+  - *Window edges trailing the head:* an edge is where GTA's camera looked, its pose asked `VR_RENDER_AHEAD_US`
+    (25 ms) ahead but shown later (GTA's frame, our block, the queue). Asking 50 ms ahead made the frames worse and
+    felt laggier (prediction error turns GTA's camera); a fade to black over the last 3° (`/data/gta6-fg-vr-edge-fade`,
+    live; 6° liked less) was liked.
+  - *Flat arms and handlebars on a scooter:* not the vehicle FOV (the window follows GTA's FOV) but the disparity
+    cap: at 64, everything nearer than ~0.7 m showed at one depth. 128 (now the default) gave them depth; at 160
+    "128 seemed ok too".
+  - *Stick turns smear (owner: "very obvious with right stick movement"; left stick too):* generated frames still
+    interpolate a stick turn through the motion vectors, the halos head turns had before `vr_block_head`. Planned
+    (StickTurnScout, not built): the camera hook already reads GTA's camera before turning it (rows right, forward,
+    up at `rbp-0xe80`, world Z up): record that base orientation with each tagged frame, also with head tracking off
+    (arm the hook whenever VR runs, skip the turn); give `g_fg_head` the whole turn (`C = base ⊗ rel`,
+    `q_ab = conj(C_A) ⊗ C_B`; mvfg.comp unchanged); put each pair's share back exactly through `pc.rot`
+    (`u_t = conj(rel_B) ⊗ s_ab^(t−1) ⊗ rel_B`, `s_ab = conj(base_A) ⊗ base_B`; no push room needed). Risks: the HUD
+    then turns with the world between real frames, as with head turns; cuts need a jump threshold.
 
 ## 7. Risks and open questions
 

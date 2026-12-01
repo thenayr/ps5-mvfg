@@ -59,7 +59,10 @@ extern "C" int32_t sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, 
 #define VR_WARP_TAB 16384u /* floats a table (Hmd2 wants at least the eye's width or height) */
 #define VR_BILINEAR_FLAG "/data/gta6-fg-vr-bilinear" /* exists: the frame read bilinear (else Catmull-Rom), live */
 #define VR_CAP_FLAG "/data/gta6-fg-vr-cap" /* the largest disparity, eye px, live */
-#define VR_CAP_DEFAULT 96.0f /* ~4.6 degrees at 95 wide: nearer than ~0.6 m reads as 0.6 m */
+/* in scale-1 eye px: nearer than k / cap shows at that one depth. 64 flattened a scooter's handlebars and the arms
+ * into one cutout (everything nearer than ~0.7 m at the 74 degree vehicle FOV, console 2026-12-05); 128 gave them
+ * depth (flat only nearer than ~0.35 m); with 160 "128 seemed ok too", and more costs strain and wider fill bands */
+#define VR_CAP_DEFAULT 128.0f
 #define VR_STEADY_FLAG "/data/gta6-fg-vr-steady" /* this frame's share of the steadied stereo depth, live */
 #define VR_STEADY_DEFAULT 0.05f /* console 2026-12-05: 0.25 -> 0.1 -> 0.05 each calmed thin lines, motion fine */
 #define VR_HOLD_FLAG "/data/gta6-fg-vr-hold" /* frames a thin line's stereo depth is held when the raster misses it, live */
@@ -83,6 +86,13 @@ extern "C" int32_t sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, 
  * "lots of judder", console 2026-12-05), but the windows moved between scenes and heavy stretches came with it off
  * too: whether a still camera makes GTA's frame dearer needs a fixed-spot A/B (VR-DESIGN.md step 3) */
 #define VR_HEAD_DEAD_DEFAULT 0.0f
+/* degrees over which the window's edges fade to black (vrstereo.comp flags bits 24-31), 0 .. 25, live. The edges are
+ * where GTA's camera looked: its pose, asked VR_RENDER_AHEAD_US ahead, reaches the panel later (GTA's frame, our block,
+ * the queue), so they trail the head ("if I wiggle my head I see them moving around a lot", console 2026-12-05; inside
+ * them Hmd2 corrects each frame from the pose it was drawn with). Asking 50 ms ahead made the frames worse and felt
+ * laggier; a 3 degree fade was liked (6 less) */
+#define VR_EDGE_FADE_FLAG "/data/gta6-fg-vr-edge-fade"
+#define VR_EDGE_FADE_DEFAULT 3.0f
 #define VR_TIMING_FLAG "/data/gta6-fg-vr-timing" /* exists: a `timing:` line a second (vr_timing_log), live */
 #define VR_PHASE_FLAG "/data/gta6-fg-vr-phase" /* us after the VR port's vblank each frame begins, live */
 #define VR_QUEUE_FULL ((int32_t)0x8a72001a)
@@ -240,6 +250,7 @@ static volatile float g_vr_white = VR_WHITE_DEFAULT;
 static volatile float g_vr_gamma = VR_GAMMA_DEFAULT;
 static volatile bool g_vr_fine = true;  /* Catmull-Rom reads of the frame (VR_BILINEAR_FLAG), vrstereo.comp flags bit 4 */
 static volatile float g_vr_warp = 0.0f; /* the lens matching the pass draws with and the tables hold, flags bits 16-23 */
+static volatile float g_vr_edge_fade = VR_EDGE_FADE_DEFAULT;
 static volatile float g_vr_cap = VR_CAP_DEFAULT;
 static volatile float g_vr_steady = VR_STEADY_DEFAULT; /* VR_STEADY_FLAG (mvfg.comp PASS 1); 1 = off */
 static volatile uint32_t g_vr_hold = VR_HOLD_DEFAULT;  /* VR_HOLD_FLAG (mvfg.comp PASS 1); 0 = off */
@@ -1227,7 +1238,7 @@ static bool vr_record_begin(uint64_t seq)
     pc.cap = g_vr_cap * (float)g_vr_eye_w / 1920.0f;
     pc.flags = (g_fg_hdr ? 1u : 0u) | (g_fg_hud_mask ? 2u : 0u) | (g_vr_10bit ? 4u : 0u) | (g_vr_fill_mirror ? 8u : 0u) |
                (g_vr_fine ? 16u : 0u) | ((uint32_t)((g_vr_gamma - 1.0f) * 100.0f + 0.5f) << 8) |
-               ((uint32_t)(g_vr_warp * 100.0f + 0.5f) << 16);
+               ((uint32_t)(g_vr_warp * 100.0f + 0.5f) << 16) | ((uint32_t)(g_vr_edge_fade * 10.0f + 0.5f) << 24);
     pc.tw = tw;
     pc.fov[0] = g_vr_fov[0];
     pc.fov[1] = g_vr_fov[1];
@@ -2254,6 +2265,13 @@ static bool vr_poll_flag(void)
             g_vr_warp = wv;
             flog(VR_LOG, "stereo: lens matching %.2f\n", (double)wv);
         }
+    }
+    const float fn = vr_read_number(VR_EDGE_FADE_FLAG, VR_EDGE_FADE_DEFAULT, 0.0f, 25.0f);
+    const float fv = fn < 0.0f ? VR_EDGE_FADE_DEFAULT : fn;
+    if (fv != g_vr_edge_fade)
+    {
+        g_vr_edge_fade = fv;
+        flog(VR_LOG, "stereo: window edges fade over %.1f degrees\n", (double)fv);
     }
     {
         struct stat bst;
