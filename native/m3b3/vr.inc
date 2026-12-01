@@ -48,6 +48,8 @@ extern "C" int32_t sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, 
 #define VR_SHARP_DEFAULT 1.0f
 #define VR_WHITE_FLAG "/data/gta6-fg-vr-white" /* HDR output: the nits shown as the headset's white, live */
 #define VR_WHITE_DEFAULT 200.0f
+#define VR_GAMMA_FLAG "/data/gta6-fg-vr-gamma" /* the eye images' gamma: > 1 lifts dark areas (dusk), 1 .. 2.5, live */
+#define VR_GAMMA_DEFAULT 1.0f
 #define VR_CAP_FLAG "/data/gta6-fg-vr-cap" /* the largest disparity, eye px, live */
 #define VR_CAP_DEFAULT 96.0f /* ~4.6 degrees at 95 wide: nearer than ~0.6 m reads as 0.6 m */
 #define VR_STEADY_FLAG "/data/gta6-fg-vr-steady" /* this frame's share of the steadied stereo depth, live */
@@ -227,6 +229,7 @@ static volatile float g_vr_ipd_mm = VR_IPD_DEFAULT; /* the eye baseline; 0 = fla
 static volatile float g_vr_sharp = VR_SHARP_DEFAULT;
 static volatile bool g_vr_10bit = true; /* the eye layers' T# FORMAT 50, vrstereo.comp flags bit 2; set at output start */
 static volatile float g_vr_white = VR_WHITE_DEFAULT;
+static volatile float g_vr_gamma = VR_GAMMA_DEFAULT;
 static volatile float g_vr_cap = VR_CAP_DEFAULT;
 static volatile float g_vr_steady = VR_STEADY_DEFAULT; /* VR_STEADY_FLAG (mvfg.comp PASS 1); 1 = off */
 static volatile uint32_t g_vr_hold = VR_HOLD_DEFAULT;  /* VR_HOLD_FLAG (mvfg.comp PASS 1); 0 = off */
@@ -1187,7 +1190,8 @@ static bool vr_record_begin(uint64_t seq)
     pc.k = ipd > 0.0f ? (float)(g_vr_eye_w / 2u) / tw * (ipd * 0.001f) : 0.0f;
     /* the largest disparity is in eye pixels of the scale-1 eye (1920 wide): the same angle at any eye scale */
     pc.cap = g_vr_cap * (float)g_vr_eye_w / 1920.0f;
-    pc.flags = (g_fg_hdr ? 1u : 0u) | (g_fg_hud_mask ? 2u : 0u) | (g_vr_10bit ? 4u : 0u) | (g_vr_fill_mirror ? 8u : 0u);
+    pc.flags = (g_fg_hdr ? 1u : 0u) | (g_fg_hud_mask ? 2u : 0u) | (g_vr_10bit ? 4u : 0u) | (g_vr_fill_mirror ? 8u : 0u) |
+               ((uint32_t)((g_vr_gamma - 1.0f) * 100.0f + 0.5f) << 8);
     pc.tw = tw;
     pc.fov[0] = g_vr_fov[0];
     pc.fov[1] = g_vr_fov[1];
@@ -2093,6 +2097,13 @@ static bool vr_poll_flag(void)
     {
         g_vr_white = wh;
         flog(VR_LOG, "stereo: HDR white at %.0f nits\n", (double)wh);
+    }
+    const float gm = vr_read_number(VR_GAMMA_FLAG, VR_GAMMA_DEFAULT, 1.0f, 2.5f);
+    const float gv = gm < 0.0f ? VR_GAMMA_DEFAULT : gm;
+    if (gv != g_vr_gamma)
+    {
+        g_vr_gamma = gv;
+        flog(VR_LOG, "stereo: gamma %.2f\n", (double)gv);
     }
     const float sn = vr_read_number(VR_STEADY_FLAG, VR_STEADY_DEFAULT, 0.02f, 1.0f);
     const float sv = sn < 0.0f ? VR_STEADY_DEFAULT : sn;

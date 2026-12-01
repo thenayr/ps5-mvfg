@@ -256,10 +256,11 @@ images at any head angle, scale feels true in first person).
   gets the geometry as one packed push word (the push block is at ps5vk's 128-byte limit); the largest disparity
   (`-vr-cap`) is in scale-1 eye pixels, scaled with the eye. A failed allocation steps the scale down by 0.05 (to
   1.0). Results: 1.15 and 1.25 each "clearly sharper"; over 85 min at 1.15 our block +0.2 ms and no more Hmd2
-  catch-ups; 1.25 = 2400×2704, 457 MiB. 1.4 (573 MiB) failed to allocate, though the direct-memory block the walk
-  sees showed 252 MiB free before and after the buffer at every scale: the eye buffer comes from elsewhere, with a
-  ceiling between 457 and 573 MiB. ~1.4 would match the 4K source's own density at first-person FOV (960 px per
-  tangent unit); beyond that adds nothing.
+  catch-ups; 1.25 = 2400×2704, 457 MiB. 1.4 (573 MiB) failed to allocate and the step-down landed on 1.35
+  (2592×2920, 523 MiB, texture 6720 wide): "sharper" than 1.25, 0 catch-ups and our block 5.9 ms over 219 s. The
+  direct-memory block the walk sees showed 252 MiB free before and after the buffer at every scale: the eye buffer
+  comes from elsewhere, with a ceiling between 523 and 573 MiB. ~1.4 would match the 4K source's own density at
+  first-person FOV (960 px per tangent unit); beyond that adds nothing.
 - **10-bit eye layers** (default; `/data/gta6-fg-vr-8bit` opts out, read when the output starts): T# FORMAT 50
   (2_10_10_10_UNORM) and the pass packs R | G<<10 | B<<20 | 3<<30; guard bands are `0xc0000000`, black in both
   formats. Hmd2 takes the T# only with `RegisterBuffers2` (the per-frame SetParam layer has none): a live rewrite of
@@ -268,6 +269,12 @@ images at any head angle, scale feels true in first person).
 - **HDR is not possible through Hmd2:** its compositor (shader at Hmd2 `+0x9cf00`) ends in the sRGB OETF into a
   hard-coded 4000×2040 2:10:10:10 UNORM panel buffer (`0x8100090022000000` at `+0x18e47`), no PQ constants anywhere
   in the module; EnableVrMode takes only `0x2000c`/`0x2000f`; the layer has no colour-space field.
+- **Dark scenes:** with GTA's SDR output (the worker logs `display buffers are 10-bit` only for HDR) the headset
+  shows GTA's own picture, and dusk and interiors were "really hard to see". Raising GTA's own brightness setting was
+  enough ("1.0 looks ok now"). `/data/gta6-fg-vr-gamma` (1 .. 2.5, default 1, live) lifts the headset alone: it
+  raises the darks at the end of the pass (`pow(c, 1/g)`, black and white kept; pc.flags bits 8-15 = g − 1 in
+  hundredths). GTA's HDR output is the other source: the pass tone-maps PQ to the panel's SDR with `-vr-white`, and
+  PQ keeps finer steps in the darks than 8-bit SDR.
 - **No foveation in Hmd2:** layers are sampled uniformly in tangent space; up to 5 layers per SetParam, and the only
   pointer in a layer (`+0xd8`) is the multilayer depth aid. Gaze is readable (`sceHmd2GazeGetResult` `+0x35510`)
   but unused by Hmd2. A narrow high-density inset layer over a full-FOV one is the untested option.
