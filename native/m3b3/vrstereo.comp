@@ -30,8 +30,7 @@
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-const uint EYE_W = 1920u, FRAME_W = 2u * EYE_W, GUARD = 384u, TEX_W = FRAME_W + 3u * GUARD, TEX_H = 2160u,
-             SLOT_WORDS = TEX_W * TEX_H;
+const uint SRC_W = 3840u, SRC_H = 2160u; // the source 4K frame; the eye geometry (eye_w, eye_h, guard, tex_w) is in pc
 
 layout(push_constant) uniform PC
 {
@@ -42,7 +41,8 @@ layout(push_constant) uniform PC
     float near_z; // metres
     float k;      // eye px x metres: disparity = k / z
     float cap;    // largest disparity, eye px
-    uint flags;   // bit 0: the frame holds packed 2:10:10:10 words (HDR output); bit 1: HUD boxes on
+    uint flags;   // bit 0: the frame holds packed 2:10:10:10 words (HDR output); bit 1: HUD boxes on; bit 2: the eye
+                  // layer is 2:10:10:10 UNORM (else 8:8:8:8); bit 3: holes mirror the background (else blur it)
     uint phase;   // 0: mark where each depth texel lands; 1: the eye pair
     float tw;     // the window's half-width tangent (16:9)
     float out_l, in_l, out_r, in_r, top, bottom; // the headset's tangents per eye: temple, nose, up, down
@@ -51,13 +51,30 @@ layout(push_constant) uniform PC
     float white;  // HDR output: the nits shown as the headset's white
     uint stab;    // bit 0: B's depth steadied over frames (mvfg.comp PASS 1) is in stabz
     float tg;     // this pair's content time (1 = the real frame)
+    uint eye_geom; // packed: bits 0-9 eye_w/32, 10-19 eye_h/8, 20-29 guard/32 (tex_w = 2*eye_w + 3*guard)
 } pc;
+// the eye geometry, unpacked from pc.eye_geom (the source frame stays SRC_W x SRC_H)
+uint ew() { return (pc.eye_geom & 0x3ffu) * 32u; }         // per-eye width
+uint eh() { return ((pc.eye_geom >> 10) & 0x3ffu) * 8u; }  // eye height
+uint gw() { return ((pc.eye_geom >> 20) & 0x3ffu) * 32u; } // guard band
+uint tw_tex() { return 2u * ew() + 3u * gw(); }            // texture width
+// an eye pixel's word in the layer's format: Hmd2's panel buffer is 2:10:10:10, so 10 bits a channel band less in
+// gradients (skies, dusk)
+uint eye_px(vec4 c)
+{
+    if ((pc.flags & 4u) == 0u)
+        return packUnorm4x8(c);
+    const uvec3 q = uvec3(round(clamp(c.rgb, 0.0, 1.0) * 1023.0));
+    return q.r | (q.g << 10u) | (q.b << 20u) | (3u << 30u);
+}
+// black in either format (the guard bands' 0xc0000000 is black in both)
+uint black_px() { return (pc.flags & 4u) != 0u ? 0xc0000000u : 0xff000000u; }
 
 layout(set = 0, binding = 0) uniform sampler2D src;                 // the frame, 3840x2176 tiled
 layout(set = 0, binding = 1, rgba16f) uniform readonly image2D dep; // .z = reversed-Z depth, .w = valid
 layout(std430, set = 0, binding = 2) writeonly buffer Eye { uint w[]; } eye;
 layout(std430, set = 0, binding = 3) readonly buffer Tags { uint tag[4]; } tags;
-layout(std430, set = 0, binding = 4) buffer Land { uint v[]; } land; // phase 0's marks: 2 x EYE_W x TEX_H, float bits
+layout(std430, set = 0, binding = 4) buffer Land { uint v[]; } land; // phase 0's marks: 2 x eye_w x eye_h, float bits
 layout(set = 0, binding = 5, r32f) uniform readonly image2D stabz;
 layout(set = 0, binding = 6, r32f) uniform image2D dmap; // phase 0: each depth texel's disparity (eye px), for phase 1
 
@@ -96,7 +113,7 @@ float disparity(vec2 q) { return imageLoad(dmap, texel_at(q)).x; }
 // Filtering packed bytes would be garbage, so the 2:1 downsample's bilinear sample is four unpacked texels.
 vec4 fetch(ivec2 p)
 {
-    const ivec2 q = clamp(p, ivec2(0), ivec2(int(FRAME_W) - 1, int(TEX_H) - 1));
+    const ivec2 q = clamp(p, ivec2(0), ivec2(int(SRC_W) - 1, int(SRC_H) - 1));
     const vec4 b = texelFetch(src, q, 0);
     if ((pc.flags & 1u) == 0u)
         return b;
@@ -135,7 +152,7 @@ vec3 hdr_to_sdr(vec3 e)
 }
 
 // the window cell of eye e (window eye px x 4K row) in the marks
-uint land_index(int e, int col, int row) { return uint(row) * 2u * EYE_W + uint(e) * EYE_W + uint(col); }
+uint land_index(int e, int col, int row) { return uint(row) * 2u * ew() + uint(e) * ew() + uint(col); }
 
 // phase 0: the depth texel (r.x, r.y) covers 4K pixels [x0, x0 + sx) x [y0, y0 + sy): window eye px [x0 / 2, ...) and
 // rows [y0, ...); each eye sees it moved by half its disparity, away from the nose: left eye +, right eye -
@@ -150,17 +167,20 @@ void splat()
         return; // no depth (the sky), or it lands within its own footprint
     const uint bits = floatBitsToUint(d); // non-negative floats order as their bits
     const vec2 f0 = vec2(r) * vec2(pc.sx, pc.sy), f1 = f0 + vec2(pc.sx, pc.sy);
+    const float s2e = float(ew()) / float(SRC_W);  // source x -> eye col
+    const float e2s = float(SRC_W) / float(ew());  // eye col -> source x
+    const float sy2e = float(eh()) / float(SRC_H); // source row -> eye row
     for (int e = 0; e < 2; e++)
     {
         const float sh = e == 0 ? 0.5 * d : -0.5 * d;
         // only over something farther: where the frame at its landing spot is as near, the warp's own steps find it
         // (most of the frame, whose atomics were most of this pass)
-        if (texel_disparity(texel_at(vec2((f0.x + f1.x) * 0.5 + 2.0 * sh, (f0.y + f1.y) * 0.5))) >= d - 0.5)
+        if (texel_disparity(texel_at(vec2((f0.x + f1.x) * 0.5 + e2s * sh, (f0.y + f1.y) * 0.5))) >= d - 0.5)
             continue;
-        const vec2 a = vec2(f0.x * 0.5 + sh, f0.y), b = vec2(f1.x * 0.5 + sh, f1.y) - 0.001;
+        const vec2 a = vec2(f0.x * s2e + sh, f0.y * sy2e), b = vec2(f1.x * s2e + sh, f1.y * sy2e) - 0.001;
         for (int col = int(floor(a.x)); col <= int(floor(b.x)); col++)
             for (int row = int(floor(a.y)); row <= int(floor(b.y)); row++)
-                if (col >= 0 && col < int(EYE_W) && row >= 0 && row < int(TEX_H))
+                if (col >= 0 && col < int(ew()) && row >= 0 && row < int(eh()))
                     atomicMax(land.v[land_index(e, col, row)], bits);
     }
 }
@@ -175,51 +195,56 @@ void main()
     const uvec2 o = gl_GlobalInvocationID.xy;
     if (pc.phase == 2u)
     { // the marks start from nothing for the next frame
-        if (o.x < 2u * EYE_W && o.y < TEX_H)
-            land.v[o.y * 2u * EYE_W + o.x] = 0u;
+        if (o.x < 2u * ew() && o.y < eh())
+            land.v[o.y * 2u * ew() + o.x] = 0u;
         return;
     }
     // the eye images, without the bands: the left eye's pixel x is at x + GUARD in the texture, the right eye's at
     // x + 2 GUARD. Hmd2 samples an eye's rectangle with the whole texture's bounds: past the image's edge it reads on
     // into the neighbour's half (console 2026-12-01: the other eye's picture "on the side"), so the bands are black
-    if (o.x >= FRAME_W || o.y >= TEX_H)
+    if (o.x >= 2u * ew() || o.y >= eh())
         return;
-    const int e = o.x < EYE_W ? 0 : 1;
-    const uint ox = o.x - uint(e) * EYE_W;
-    const uint word = o.y * TEX_W + uint(e + 1) * GUARD + o.x;
+    const int e = o.x < ew() ? 0 : 1;
+    const uint ox = o.x - uint(e) * ew();
+    const uint word = o.y * tw_tex() + uint(e + 1) * gw() + o.x;
+    const uint SLOT_WORDS = tw_tex() * eh();
+    const float e2s = float(SRC_W) / float(ew());  // eye col -> source x
+    const float s2e = float(ew()) / float(SRC_W);  // source x -> eye col
+    const float sy2e = float(eh()) / float(SRC_H); // source row -> eye row (land)
     const float s = e == 0 ? -1.0 : 1.0;
     // this eye pixel's ray in the head's frame: the image spans [-left, right] x [top, -bottom] in tangents, the left
     // eye's left edge its temple, the right eye's its nose
     const float left_t = e == 0 ? pc.out_l : pc.in_r, right_t = e == 0 ? pc.in_l : pc.out_r;
-    const vec3 ray = vec3(-left_t + (float(ox) + 0.5) / float(EYE_W) * (left_t + right_t),
-                          pc.top - (float(o.y) + 0.5) / float(TEX_H) * (pc.top + pc.bottom), -1.0);
+    const vec3 ray = vec3(-left_t + (float(ox) + 0.5) / float(ew()) * (left_t + right_t),
+                          pc.top - (float(o.y) + 0.5) / float(eh()) * (pc.top + pc.bottom), -1.0);
     const vec3 wr = vec3(dot(vec3(pc.rot[0], pc.rot[1], pc.rot[2]), ray), dot(vec3(pc.rot[3], pc.rot[4], pc.rot[5]), ray),
                          dot(vec3(pc.rot[6], pc.rot[7], pc.rot[8]), ray));
     const float th = pc.tw * 0.5625;
     const vec2 t = vec2(wr.x, -wr.y) / max(-wr.z, 1e-6); // the window's tangents, y down
     if (wr.z > -1e-4 || abs(t.x) >= pc.tw || abs(t.y) >= th)
     {
-        eye.w[pc.slot * SLOT_WORDS + word] = 0xff000000u; // beside the window, or behind
+        eye.w[pc.slot * SLOT_WORDS + word] = black_px(); // beside the window, or behind
         return;
     }
     // where this eye pixel looks into the window with no disparity: eye px (half 4K px) and 4K rows
-    const vec2 f = (t / vec2(pc.tw, th) + 1.0) * 0.5 * vec2(float(FRAME_W), float(TEX_H));
-    const float ex = f.x * 0.5;
+    const vec2 f = (t / vec2(pc.tw, th) + 1.0) * 0.5 * vec2(float(SRC_W), float(SRC_H));
+    const float ex = f.x * s2e;
     const float y = f.y;
     // the mark phase 0 left in this window cell (none = 0)
-    const float landed = uintBitsToFloat(land.v[land_index(e, min(int(ex), int(EYE_W) - 1), min(int(y), int(TEX_H) - 1))]);
+    const float landed = uintBitsToFloat(land.v[land_index(e, min(int(ex), int(ew()) - 1), min(int(y * sy2e), int(eh()) - 1))]);
     const uint hud = tags.tag[3];
     const bool fresh = (pc.flags & 2u) != 0u && (hud >> 2) == (pc.seq & 0x3fffffffu);
-    const vec2 q0 = vec2(ex * 2.0, y);
+    const vec2 q0 = vec2(ex * e2s, y);
     const bool hud_box = fresh && (((hud & HUD_MAP) != 0u && on_minimap(q0)) || ((hud & HUD_COMPASS) != 0u && on_compass(q0)));
     float mm = ex;     // where the eye pixel looks into the frame (eye px)
     float shown = 0.0; // the disparity of the surface shown there
     float hole = 0.0, hole_cut = 0.0; // a hole: the direction into the farther surface (eye px), the edge's disparity
+    float hole_d = 0.0;               // how far behind the edge the farther surface's own (hidden) pixel is, eye px
     if (!hud_box)
     {
         // 1. fixed-point steps: m = e + s * d(m) / 2 until two steps in a row agree (none where there is no depth:
         //    the sky stays put)
-        const float pd = disparity(vec2(ex * 2.0, y));
+        const float pd = disparity(vec2(ex * e2s, y));
         if (pd > 0.0)
         {
             // two fixed-point steps settle within a surface; two more only where they did not (an edge)
@@ -229,7 +254,7 @@ void main()
                 pm = mm;
                 pdm = dm;
                 mm = ex + s * 0.5 * dm;
-                dm = disparity(vec2(mm * 2.0, y));
+                dm = disparity(vec2(mm * e2s, y));
             }
             if (abs(dm - pdm) <= 0.5)
                 shown = dm;
@@ -244,7 +269,7 @@ void main()
                 const float far_d = min(dm, pdm), cut = 0.5 * (far_d + max(dm, pdm));
                 const float pf = ex + s * 0.5 * far_d;
                 shown = far_d;
-                if (abs(disparity(vec2(pf * 2.0, y)) - far_d) <= 0.5)
+                if (abs(disparity(vec2(pf * e2s, y)) - far_d) <= 0.5)
                     mm = pf;
                 else
                 {
@@ -252,7 +277,7 @@ void main()
                     for (int i = 0; i < 6; ++i)
                     {
                         const float c = 0.5 * (a + b);
-                        if (disparity(vec2(c * 2.0, y)) > cut)
+                        if (disparity(vec2(c * e2s, y)) > cut)
                             b = c;
                         else
                             a = c;
@@ -260,6 +285,7 @@ void main()
                     mm = a;
                     hole = a > b ? 1.0 : -1.0;
                     hole_cut = cut;
+                    hole_d = abs(pf - a);
                 }
             }
         }
@@ -267,21 +293,30 @@ void main()
         if (landed > shown)
         {
             const float pl = ex + s * 0.5 * landed; // where its pixel is, within the pixel it marked
-            if (abs(disparity(vec2(pl * 2.0, y)) - landed) <= 2.0)
+            if (abs(disparity(vec2(pl * e2s, y)) - landed) <= 2.0)
             {
                 mm = pl;
                 hole = 0.0;
             }
         }
     }
-    if (mm < 0.0 || mm >= float(EYE_W))
+    if (mm < 0.0 || mm >= float(ew()))
     {
-        eye.w[pc.slot * SLOT_WORDS + word] = 0xff000000u; // the frame's edge, at the depth it shows: black
+        eye.w[pc.slot * SLOT_WORDS + word] = black_px(); // the frame's edge, at the depth it shows: black
         return;
     }
-    const vec2 q = vec2(mm * 2.0, y);
+    const vec2 q = vec2(mm * e2s, y);
     vec4 c;
-    if (hole != 0.0)
+    if (hole != 0.0 && (pc.flags & 8u) != 0u)
+    {
+        // a hole, mirrored: the farther surface's pixel as far on the open side of the edge as its own pixel lies
+        // hidden behind it (2 px out: the edge's own pixels carry the nearer surface's anti-aliased colour), so the
+        // band carries on the background's texture - neighbouring hole pixels take neighbouring columns - where the
+        // blur below read as a "transparent border" (console 2026-12-05). Onto a nearer surface: the edge's pixel.
+        const vec2 qm = vec2((mm + hole * (hole_d + 2.0)) * e2s, y);
+        c = disparity(qm) <= hole_cut ? frame_at(qm) : frame_at(q);
+    }
+    else if (hole != 0.0)
     {
         // a hole: the farther surface beside the edge, averaged over a patch of it (columns 2 .. 14 eye px into it,
         // rows +-12), so the stretch reads as an out-of-focus band rather than one streak per row (console
@@ -295,7 +330,7 @@ void main()
         for (int j = 0; j < 4; ++j)
             for (int i = 0; i < 4; ++i)
             {
-                const vec2 qs = vec2((mm + hole * cols[i]) * 2.0, y + rows[j]);
+                const vec2 qs = vec2((mm + hole * cols[i]) * e2s, y + rows[j]);
                 if (disparity(qs) <= hole_cut)
                 {
                     sum += frame_at(qs);
@@ -313,8 +348,8 @@ void main()
             // in the frame (frame px per eye px near the middle of the view), weighted by the room the local contrast
             // leaves
             const float th2 = pc.tw * 0.5625;
-            const vec2 step = max(vec2(1.0), vec2(float(FRAME_W) / (2.0 * pc.tw) / (float(EYE_W) / (left_t + right_t)),
-                                                  (pc.top + pc.bottom) / (2.0 * th2)));
+            const vec2 step = max(vec2(1.0), vec2(float(SRC_W) / (2.0 * pc.tw) / (float(ew()) / (left_t + right_t)),
+                                                  float(SRC_H) / (2.0 * th2) / (float(eh()) / (pc.top + pc.bottom))));
             const vec3 n = frame_at(q - vec2(0.0, step.y)).rgb, so = frame_at(q + vec2(0.0, step.y)).rgb;
             const vec3 we = frame_at(q - vec2(step.x, 0.0)).rgb, ea = frame_at(q + vec2(step.x, 0.0)).rgb;
             const vec3 mn = min(c.rgb, min(min(n, so), min(we, ea)));
@@ -326,5 +361,5 @@ void main()
     }
     if ((pc.flags & 1u) != 0u)
         c.rgb = hdr_to_sdr(c.rgb);
-    eye.w[pc.slot * SLOT_WORDS + word] = packUnorm4x8(c);
+    eye.w[pc.slot * SLOT_WORDS + word] = eye_px(c);
 }

@@ -980,6 +980,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
             g_fg_head.on = false;
         g_fg_stab_on = vr && g_vr_steady < 1.0f; /* the eye pairs' depth, steadied over frames (mvfg.comp PASS 1) */
         g_fg_stab_new = g_vr_steady;
+        g_fg_stab_hold = g_vr_hold;
 #elif G6_MVFG
         const float t0 = gens == 2u ? 1.0f / 3.0f : 0.5f, t1 = 2.0f / 3.0f;
 #endif

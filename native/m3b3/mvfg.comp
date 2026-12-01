@@ -97,11 +97,17 @@ layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D lvl0b;
 // (dilated) depth puts it on the nearer one, smoothed as TAA smooths colour (the last block's where A has the point -
 // B's motion before the head's turn is taken out: A's own raster - clamped to this texel's 5-tap range), decides it with
 // hysteresis (nearer above STAB_TO_NEAR, farther below STAB_TO_FAR), so a texel the jitter covers half the time keeps
-// its side. The history holds the smoothed depth, its sign the side (- = farther); stabz the depth the eye pairs read.
-layout(set = 0, binding = 5, r32f) uniform image2D hist0;
-layout(set = 0, binding = 6, r32f) uniform image2D hist1;
+// its side. The history holds the smoothed depth, its sign the side (- = farther) (.x); stabz the depth the eye pairs read.
+// A line thinner than a render texel (power lines, twigs against the sky) the jittered raster hits only some frames: in
+// a frame none of the 5 taps hits, there is no step to decide on, and the texel took the farther surface's depth while
+// its colour (TAA's) still showed the line - the line's disparity flickered between its own and the sky's ("edge
+// shimmer", gone in flat; console 2026-12-05). So .y holds the nearer depth the texel last showed, + 2 x the frames held
+// since (reversed-Z depth <= 1): a nearer-side texel keeps it through up to `hold` frames (bits 16..23) with nothing that
+// near in its taps, the smoothed depth as it was. A surface that truly left (a car driving off) trails as long.
+layout(set = 0, binding = 5, rg32f) uniform image2D hist0;
+layout(set = 0, binding = 6, rg32f) uniform image2D hist1;
 layout(set = 0, binding = 7, r32f) uniform writeonly image2D stabz;
-const uint STAB_ON = 1u, STAB_HIST = 2u, STAB_CUR1 = 4u; // bits 8..15: this frame's share x 255
+const uint STAB_ON = 1u, STAB_HIST = 2u, STAB_CUR1 = 4u; // bits 8..15: this frame's share x 255; 16..23: hold frames
 const float STAB_TO_NEAR = 0.6, STAB_TO_FAR = 0.2;
 void main()
 {
@@ -131,25 +137,45 @@ void main()
     }
     if ((pc.stab & STAB_ON) != 0u)
     {
+        const uint hold = (pc.stab >> 16) & 255u;
         float f = bd;
         bool nearer = true;
+        float was = 0.0, nz = 0.0; // the history's smoothed depth; the nearer depth this texel last showed
+        uint held = 0u;            // the frames that depth has been held
         const ivec2 g = ivec2(floor(vec2(o) + 0.5 + bm)); // A's texel: nearest, as the sign does not interpolate
         if ((pc.stab & STAB_HIST) != 0u && all(greaterThanEqual(g, ivec2(0))) && all(lessThanEqual(g, lim)))
         {
-            const float v = (pc.stab & STAB_CUR1) != 0u ? imageLoad(hist0, g).x : imageLoad(hist1, g).x;
-            nearer = v >= 0.0;
-            f = mix(clamp(abs(v), lo, hi), bd, float((pc.stab >> 8) & 255u) / 255.0);
+            const vec2 v = (pc.stab & STAB_CUR1) != 0u ? imageLoad(hist0, g).xy : imageLoad(hist1, g).xy;
+            nearer = v.x >= 0.0;
+            was = abs(v.x);
+            f = mix(clamp(was, lo, hi), bd, float((pc.stab >> 8) & 255u) / 255.0);
+            held = uint(v.y * 0.5);
+            nz = v.y - 2.0 * float(held);
         }
         float z = bd;
         if (hi > lo * 1.015 + 1e-5)
         {
             nearer = (f - lo) / (hi - lo) > (nearer ? STAB_TO_FAR : STAB_TO_NEAR);
             z = nearer ? hi : lo;
+            nz = nearer ? hi : 0.0;
+            held = 0u;
         }
-        if ((pc.stab & STAB_CUR1) != 0u)
-            imageStore(hist1, o, vec4(nearer ? f : -f));
+        else if (nearer && held < hold && nz > hi * 1.015 + 1e-5)
+        { // the raster missed the nearer surface this frame: keep it
+            z = nz;
+            f = was;
+            held++;
+        }
         else
-            imageStore(hist0, o, vec4(nearer ? f : -f));
+        {
+            nz = 0.0;
+            held = 0u;
+        }
+        const vec4 h = vec4(nearer ? f : -f, nz + 2.0 * float(held), 0.0, 0.0);
+        if ((pc.stab & STAB_CUR1) != 0u)
+            imageStore(hist1, o, h);
+        else
+            imageStore(hist0, o, h);
         imageStore(stabz, o, vec4(z));
     }
     if (head_on())

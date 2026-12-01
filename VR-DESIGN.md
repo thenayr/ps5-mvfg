@@ -237,7 +237,7 @@ images at any head angle, scale feels true in first person).
   window showed everything at 55% of its angular size at its true stereo distance, which read as a miniature world.
   A number in the flag still fixes the size. Aiming zoom shrinks an `auto` window (true size undoes the zoom).
 - **Sharpening:** contrast-adaptive (CAS-style, the frame read at the eye pixel and 4 neighbours an eye pixel apart),
-  `/data/gta6-fg-vr-sharp` 0 .. 1, default 0.6, live.
+  `/data/gta6-fg-vr-sharp` 0 .. 1, default 1.0 (console 2026-12-05: 0.4 looked softer *and* shimmered more), live.
 - **Frame times (`vr_plan_block`):** a cursor walks the 90 Hz grid in content time (the worker's flip times); each
   grid point inside a game frame is a frame generated at that t, at most 3 (mvfg's round makes 2, a second round the
   third, `mvfg_record_extra`). A game frame a whole number of refreshes long (within 3%: the 30 fps hold) locks the
@@ -250,8 +250,26 @@ images at any head angle, scale feels true in first person).
   shows. Mistakes on the way (console 2026-12-01): period − 300 µs pacing began 1.35% too many frames (HLA saw the
   same); following the vblank *count* (HLA's cure) fed back and filled the queue; 6 slots by (output set, kind) and a
   per-slot pose let a later block draw over queued pairs ("rubberbanding") and gave them the wrong head pose.
-- Open: the picture is soft at the 127° size; free direct memory after the 288 MiB buffer is about 211 MiB before
-  the VR init's 129 MiB, which leaves little for larger eye images.
+- **Eye image size:** `/data/gta6-fg-vr-eye-scale` 1.0 .. 1.5 (default 1.25), read at module init: eye images
+  round(1920·s) × round(2160·s) (multiples of 32 / 8), guard bands round(384·s); the source frame, TV buffers and
+  VideoOut attribute stay 3840×2160, and Hmd2 accepts layer textures wider than the attribute (6336 at 1.25). The pass
+  gets the geometry as one packed push word (the push block is at ps5vk's 128-byte limit); the largest disparity
+  (`-vr-cap`) is in scale-1 eye pixels, scaled with the eye. A failed allocation retries at 1.0. Results: 1.15 and
+  1.25 each "clearly sharper"; over 85 min at 1.15 our block +0.2 ms and no more Hmd2 catch-ups; 1.25 = 2400×2704,
+  457 MiB. The eye buffer is not taken from the direct-memory block the walk sees (252 MiB free before and after
+  it at every scale), so memory did not bind. ~1.4 matches the 4K source's own density at first-person FOV (960 px
+  per tangent unit); beyond that adds nothing.
+- **10-bit eye layers** (default; `/data/gta6-fg-vr-8bit` opts out, read when the output starts): T# FORMAT 50
+  (2_10_10_10_UNORM) and the pass packs R | G<<10 | B<<20 | 3<<30; guard bands are `0xc0000000`, black in both
+  formats. Hmd2 takes the T# only with `RegisterBuffers2` (the per-frame SetParam layer has none): a live rewrite of
+  the registered T# was ignored and the 10-bit words showed as 8-bit ("rainbow"). Registered from the start: same
+  colours, smoother gradients.
+- **HDR is not possible through Hmd2:** its compositor (shader at Hmd2 `+0x9cf00`) ends in the sRGB OETF into a
+  hard-coded 4000×2040 2:10:10:10 UNORM panel buffer (`0x8100090022000000` at `+0x18e47`), no PQ constants anywhere
+  in the module; EnableVrMode takes only `0x2000c`/`0x2000f`; the layer has no colour-space field.
+- **No foveation in Hmd2:** layers are sampled uniformly in tangent space; up to 5 layers per SetParam, and the only
+  pointer in a layer (`+0xd8`) is the multilayer depth aid. Gaze is readable (`sceHmd2GazeGetResult` `+0x35510`)
+  but unused by Hmd2. A narrow high-density inset layer over a full-FOV one is the untested option.
 
 **3. Head tracking (optional).** Runs: `/data/gta6-fg-vr-head` (live) turns GTA's camera with the head.
 - Find the game camera's rotation with a hardware watchpoint (ps5debug), then hook it to add the HMD's yaw/pitch
@@ -280,6 +298,28 @@ images at any head angle, scale feels true in first person).
   - Left: slight doubling in quick turns; at 1440p GTA drops below 30 fps in heavy areas (about 1.2 refreshes a
     second without a new pair). Our block costs ~4.95 ms of GPU in busy views at 1296p (generator ~2.6 ms; the
     stereo passes share one disparity map per pair).
+- **Picture quality and headroom (2026-12-05).**
+  - *Edge shimmer on wires and twigs* stopped on a frozen pair and in flat (`-vr-ipd` 0): it was the stereo depth.
+    The game's jittered raster misses lines thinner than a render texel some frames; with none of the steadying
+    pass's 5 taps on the line there was no step to decide and the texel took the sky's depth while its (TAA) colour
+    still showed the line. Steadying share 0.25 → 0.1 → 0.05 each calmed it (moving objects fine; default 0.05), and
+    mvfg.comp PASS 1's history gained `.y`: the nearer depth a texel last showed, held through up to
+    `/data/gta6-fg-vr-hold` frames (default 3) with nothing that near in its taps.
+  - *Borders beside near objects* are disocclusions (each eye's side of a near object shows background the game
+    never drew; width ∝ baseline: 45 mm narrowed them but the world looked wrong). The fill now mirrors the farther
+    surface about the edge (`hole_d` = how far its hidden pixel lies behind the edge, +2 px past the anti-aliased
+    edge): "less distracting" than the 4×4 blurred patch, which `/data/gta6-fg-vr-fill-blur` brings back.
+  - *Softer with head tracking on:* GTA's TAA upscaler only converges while its camera holds still, and the head's
+    tremor moves it a render pixel or two a frame. A dead zone in `vr_cam_hook` (the camera holds an orientation
+    while the head stays within `/data/gta6-fg-vr-head-dead` degrees of it, dragged at the edge beyond, and the frame
+    records the held pose) was "better" for sharpness, but in a first A/B the block GPU wait went 6.1 → 13.1 ms at
+    1°. That A/B moved between scenes (heavy stretches also came with the zone off), so the cost is unproven; the
+    default is off until a fixed-spot A/B.
+  - *Heavy views:* facing a downtown glass tower, the block GPU wait (GTA's next frame + ours) went 7–12 → 32 ms and
+    half the refreshes had no new frame; facing away, none. VI-Patch entries from HSgod's unlocker, each its own
+    toggle: Low Volumetrics, No RT Shadows, Low BVH (5 min: catch-ups 2.8 → 0.7/s), Low RT GI (GI tier 1 → 0: with
+    PSSR off the settings struct at `*(*(0xe76f510)+8)` still holds `+0xc6c` = 1). Patch state is checked in the
+    game's memory with the read-only inspector (the 1296p site was found unpatched once: 2560×1440 renders).
 
 ## 7. Risks and open questions
 
