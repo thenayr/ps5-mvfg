@@ -756,13 +756,49 @@ static void present_frame_job(const frame_job &j)
             /* the chain runs after the game's next frame: wait for its marker (up to 300 ms) */
             const uint64_t m0 = tsc();
             bool reached = false;
+#if G6_VR
+            /* the chain runs right after the game's frame j.seq + 1 and its label (flip_hook): from that label to the
+             * marker is the chain's own GPU time, measured when the label came during the wait */
+            const auto label_at = [&j]() {
+                ps5vk_flush_cpu_cache((const void *)g_label, 4);
+                return (int32_t)(*g_label - (uint32_t)(j.seq + 1u)) >= 0;
+            };
+            const bool label_early = label_at();
+            uint64_t t_label = 0;
+            uint32_t iv = 0; /* its slot in g_vr_blk_iv once the label came */
+#endif
             while (!(reached = marker_reached(j.seq)))
             {
+#if G6_VR
+                if (!t_label && !label_early && label_at())
+                {
+                    t_label = tsc();
+                    iv = g_vr_blk_iv_n;
+                    g_vr_blk_iv[iv & 7u][1] = 0; /* running */
+                    g_vr_blk_iv[iv & 7u][0] = sceKernelGetProcessTime();
+                    __atomic_store_n(&g_vr_blk_iv_n, iv + 1u, __ATOMIC_RELEASE);
+                }
+#endif
                 if (TSC_NS(m0, tsc()) > 300000000ull)
                     break;
                 usleep(100);
             }
-            g_marker_wait_ns += TSC_NS(m0, tsc());
+            const uint64_t waited = TSC_NS(m0, tsc());
+            g_marker_wait_ns += waited;
+#if G6_VR
+            g_vr_gpu_wait_ns += waited;
+            g_vr_gpu_waits++;
+            g_vr_blk_all++;
+            if (t_label)
+                __atomic_store_n(&g_vr_blk_iv[iv & 7u][1], sceKernelGetProcessTime(), __ATOMIC_RELEASE);
+            if (reached && t_label)
+            {
+                const uint64_t ns = TSC_NS(t_label, tsc());
+                g_vr_blk_ns_sum += ns;
+                g_vr_blk_ns_n++;
+                g_vr_blk_ns_max = ns > g_vr_blk_ns_max ? ns : g_vr_blk_ns_max;
+            }
+#endif
             chain_ran = reached;
             stereo = reached && s.stereo;
             if (stereo)
@@ -959,7 +995,9 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         {
             stereo = true;
             uint32_t gi = 0;
-            for (uint32_t i = 0; i < plan.n; i++)
+            /* frozen (vr.inc VR_FREEZE_FLAG): a headset block without pairs - none queued, no slot written - so the VR
+             * thread keeps showing the last pair with its own pose */
+            for (uint32_t i = 0; i < plan.n && !g_vr_freeze; i++)
             {
                 uint64_t f;
                 if (plan.t[i] >= 1.0f)

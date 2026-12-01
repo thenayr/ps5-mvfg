@@ -253,11 +253,33 @@ images at any head angle, scale feels true in first person).
 - Open: the picture is soft at the 127° size; free direct memory after the 288 MiB buffer is about 211 MiB before
   the VR init's 129 MiB, which leaves little for larger eye images.
 
-**3. Head tracking (optional).**
+**3. Head tracking (optional).** Runs: `/data/gta6-fg-vr-head` (live) turns GTA's camera with the head.
 - Find the game camera's rotation with a hardware watchpoint (ps5debug), then hook it to add the HMD's yaw/pitch
   (from VrTracker2) to the player's camera.
 - Render pose = the head pose used for that frame, so reprojection only corrects the remaining latency.
 - Check: turning your head turns the view 1:1, with no drift after a minute.
+- **Judder in busy views (2026-12-02 .. 12-04).** The whole view doubled/strobed in head turns, only in busy scenes
+  (the strip, the club); smooth when still or in calm scenes. It also doubled with head tracking off, and on a
+  **frozen pair** (`/data/gta6-fg-vr-freeze`, live: the worker records no pairs, so Hmd2 re-shows the last one with
+  its own pose every refresh): the fault was Hmd2's correction, not our frames.
+  - Ruled out by measurement: the VR thread (prediction to flip ≤ 0.06 ms, woke ≤ 0.17 ms late), the pose tags
+    (grabs: image shift matches the tag), an eye slot drawn over while Hmd2 may read it (0 of 5596), the CPU of
+    Hmd2's thread (`SceHmd2Reprojection`, created in GTA's process with Initialize's `+0x10` priority and `+0x14`
+    cores, 0x1f00) and of the tracker's two threads: all 13 cores changed nothing. Layer `+0x98` is validated (50:
+    SetParam `0x8a720009`, no flips).
+  - Decisive (frozen pair, quick turns): GTA running → strong doubling; GTA paused → none; GTA's camera at the
+    sky → strong; **720p → none**. GTA's GPU load made Hmd2's correction (GPU work) finish late, and that refresh
+    showed a correction for the wrong moment. Late flip takes (up to 12 ms) and catch-ups (BeginFrame handing out
+    the previous frame's display slot) mark it.
+  - **Fix:** `sceHmd2ReprojectionInitialize`'s `+0x30` = 7000 µs (`VR_REP_LEAD_US`; valid 2000..7000, 0 = HLA's
+    3000; Hmd2 hands it to VideoOut with the headset's port, and BeginFrame's horizon grew by the same 4 ms: how
+    early before each scan-out the correction starts) and GTA's frames due 7000 µs after a VR vblank
+    (`VR_GAME_PHASE_US`; 6000..8000 best, 10000 twice the catch-up seconds). Frozen pair at 1296p: strong →
+    slight. Normal play: catch-up seconds 2% at 1296p and 3% at 1440p with VI-Patch's PS5 preset off (39% with it
+    on).
+  - Left: slight doubling in quick turns; at 1440p GTA drops below 30 fps in heavy areas (about 1.2 refreshes a
+    second without a new pair). Our block costs ~4.95 ms of GPU in busy views at 1296p (generator ~2.6 ms; the
+    stereo passes share one disparity map per pair).
 
 ## 7. Risks and open questions
 

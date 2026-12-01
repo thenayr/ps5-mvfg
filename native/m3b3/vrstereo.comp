@@ -3,7 +3,8 @@
 // motion-vector generator's block, after its resolves). gen_vrstereo_spv_h.sh -> vrstereo_spv.h.
 //
 // Output: one texture per eye pair, 4992x2160 RGBA8 words, linear: a black guard band, the left eye's 1920 columns, a
-// band, the right eye's, a band; at slot pc.slot of the eye buffer. Each eye image covers the headset's whole field
+// band, the right eye's, a band; at slot pc.slot of the eye buffer. The bands are written once, by the CPU (vr.inc
+// vr_stereo_init); the pass covers the eye images. Each eye image covers the headset's whole field
 // of view (its own tangents, passed to Hmd2 with the frame) from the head pose the pair is submitted with. The game is
 // a 16:9 window fixed in the room, |tan_x| <= tw in its own frame: each eye pixel's ray, turned into the window's
 // frame (pc.rot), lands on it or misses (black). Hmd2 then corrects only the head's motion until the display.
@@ -18,12 +19,14 @@
 // foreground object's edge strip in place, a second copy of it "sticking out to the side" in each eye):
 //  1. four fixed-point steps from the pixel straight behind e; if they settle, that surface's pixel is shown;
 //  2. if they cycle (an edge between two surfaces), the farther one's pixel is shown if it lands here, else nothing
-//     does (a hole the nearer surface covered): the farther surface's nearest pixel is stretched over it;
 //  3. a surface nearer than that may still land here from the side the picture moves away from (a pole's shifted
 //     copy): a first phase, one thread per depth texel, marks every window cell (eye px x 4K row, per eye) each
 //     texel lands on with its disparity (the larger wins), and the warp finds it in one read; a third phase clears
 //     the marks. An eye pixel that resolves outside the frame is black: the window's edge sits at the depth it shows
 //     (a thin outline at the far distance, wider where something near touches the edge).
+// The first phase also writes each texel's disparity into dmap, which the warp reads (one load per step, where its
+// steadied depth took two dependent ones and the arithmetic: the A/B on console 2026-12-02 put steadying at 0.8 ms
+// of a 5.5 ms block, the three pairs 2.85 ms).
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -56,6 +59,7 @@ layout(std430, set = 0, binding = 2) writeonly buffer Eye { uint w[]; } eye;
 layout(std430, set = 0, binding = 3) readonly buffer Tags { uint tag[4]; } tags;
 layout(std430, set = 0, binding = 4) buffer Land { uint v[]; } land; // phase 0's marks: 2 x EYE_W x TEX_H, float bits
 layout(set = 0, binding = 5, r32f) uniform readonly image2D stabz;
+layout(set = 0, binding = 6, r32f) uniform image2D dmap; // phase 0: each depth texel's disparity (eye px), for phase 1
 
 const uint HUD_MAP = 1u, HUD_COMPASS = 2u;
 bool on_minimap(vec2 q) { return distance(q, clamp(q, vec2(94.0, 1797.0), vec2(638.0, 2075.0))) <= 32.5; }
@@ -77,15 +81,16 @@ float depth_at(ivec2 r)
     return imageLoad(stabz, b).x;
 }
 
-// disparity in eye pixels of the frame at 4K position q
-float disparity(vec2 q)
+// the disparity in eye pixels of depth texel r (0: none)
+float texel_disparity(ivec2 r)
 {
-    const ivec2 r = clamp(ivec2(q / vec2(pc.sx, pc.sy)), ivec2(0), ivec2(int(pc.rw) - 1, int(pc.rh) - 1));
     const float z = depth_at(r);
-    if (z <= 0.0)
-        return 0.0;
-    return min(pc.k * z / pc.near_z, pc.cap); // k / z, z = near / d
+    return z > 0.0 ? min(pc.k * z / pc.near_z, pc.cap) : 0.0; // k / z, z = near / d
 }
+// the depth texel under the frame's 4K position q
+ivec2 texel_at(vec2 q) { return clamp(ivec2(q / vec2(pc.sx, pc.sy)), ivec2(0), ivec2(int(pc.rw) - 1, int(pc.rh) - 1)); }
+// phase 1: the disparity of the frame at 4K position q, from phase 0's map
+float disparity(vec2 q) { return imageLoad(dmap, texel_at(q)).x; }
 // HDR output: the frame image holds the game's packed 2:10:10:10 words in its R8G8B8A8 bytes (mvfg.inc), which a
 // sampler would read as rainbow colours. The bytes go back into the word and its three 10-bit channels come out.
 // Filtering packed bytes would be garbage, so the 2:1 downsample's bilinear sample is four unpacked texels.
@@ -139,17 +144,19 @@ void splat()
     const ivec2 r = ivec2(gl_GlobalInvocationID.xy);
     if (r.x >= int(pc.rw) || r.y >= int(pc.rh))
         return;
-    const float z = depth_at(r);
-    if (z <= 0.0)
-        return;
-    const float d = min(pc.k * z / pc.near_z, pc.cap);
+    const float d = texel_disparity(r);
+    imageStore(dmap, r, vec4(d));
     if (d < 1.0)
-        return; // lands within its own footprint
+        return; // no depth (the sky), or it lands within its own footprint
     const uint bits = floatBitsToUint(d); // non-negative floats order as their bits
     const vec2 f0 = vec2(r) * vec2(pc.sx, pc.sy), f1 = f0 + vec2(pc.sx, pc.sy);
     for (int e = 0; e < 2; e++)
     {
         const float sh = e == 0 ? 0.5 * d : -0.5 * d;
+        // only over something farther: where the frame at its landing spot is as near, the warp's own steps find it
+        // (most of the frame, whose atomics were most of this pass)
+        if (texel_disparity(texel_at(vec2((f0.x + f1.x) * 0.5 + 2.0 * sh, (f0.y + f1.y) * 0.5))) >= d - 0.5)
+            continue;
         const vec2 a = vec2(f0.x * 0.5 + sh, f0.y), b = vec2(f1.x * 0.5 + sh, f1.y) - 0.001;
         for (int col = int(floor(a.x)); col <= int(floor(b.x)); col++)
             for (int row = int(floor(a.y)); row <= int(floor(b.y)); row++)
@@ -172,19 +179,14 @@ void main()
             land.v[o.y * 2u * EYE_W + o.x] = 0u;
         return;
     }
-    if (o.x >= TEX_W || o.y >= TEX_H)
+    // the eye images, without the bands: the left eye's pixel x is at x + GUARD in the texture, the right eye's at
+    // x + 2 GUARD. Hmd2 samples an eye's rectangle with the whole texture's bounds: past the image's edge it reads on
+    // into the neighbour's half (console 2026-12-01: the other eye's picture "on the side"), so the bands are black
+    if (o.x >= FRAME_W || o.y >= TEX_H)
         return;
-    const uint word = o.y * TEX_W + o.x;
-    // the texture: a guard band, the left eye's image, a band, the right eye's image, a band. Hmd2 samples an eye's
-    // rectangle with the whole texture's bounds: past the image's edge it reads on into the neighbour's half
-    // (console 2026-12-01: the other eye's picture "on the side"), so the bands are black
-    const int e = o.x < GUARD + EYE_W ? 0 : 1;
-    const uint ox = e == 0 ? o.x - GUARD : o.x - (2u * GUARD + EYE_W);
-    if (o.x < GUARD || ox >= EYE_W)
-    {
-        eye.w[pc.slot * SLOT_WORDS + word] = 0xff000000u;
-        return;
-    }
+    const int e = o.x < EYE_W ? 0 : 1;
+    const uint ox = o.x - uint(e) * EYE_W;
+    const uint word = o.y * TEX_W + uint(e + 1) * GUARD + o.x;
     const float s = e == 0 ? -1.0 : 1.0;
     // this eye pixel's ray in the head's frame: the image spans [-left, right] x [top, -bottom] in tangents, the left
     // eye's left edge its temple, the right eye's its nose

@@ -102,6 +102,7 @@ static uint64_t g_fg_cuts_seen = 0, g_fg_cut_blocks = 0;
 
 static bool g_fg_ready = false;
 static volatile bool g_fg_on = false;
+static volatile bool g_fg_vr_wants = false; /* the VR flag is up (vr.inc's thread): the headset needs this generator */
 static uint64_t g_fg_last_seq = ~0ull; /* the last block that recorded a snapshot (seq) */
 static uint64_t g_fg_blocks = 0, g_fg_gen_blocks = 0, g_fg_switches = 0;
 static VkPipeline g_fg_pipe[FG_PASSES] = {};
@@ -457,8 +458,9 @@ static void mvfg_poll(void)
         flog("/data/gta6-worker.txt", "live: mvfg camera cuts %s\n",
              cut_on ? "show the nearer real frame" : "are interpolated like the rest");
     }
-    /* with 10-bit buffers LSFG's picture is garbage, so HDR output selects this generator by itself */
-    const bool want = g_fg_ready && (stat("/data/gta6-fg-mvfg", &st) == 0 || g_fg_hdr);
+    /* with 10-bit buffers LSFG's picture is garbage, and the headset needs this generator's depth (LSFG's flat frames
+     * went to it as the TV buffers: the world repeated past the window, console 2026-12-02, SDR): either selects it */
+    const bool want = g_fg_ready && (stat("/data/gta6-fg-mvfg", &st) == 0 || g_fg_hdr || g_fg_vr_wants);
     if (want == g_fg_on)
         return;
     g_fg_on = want;
