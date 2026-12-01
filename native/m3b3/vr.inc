@@ -669,12 +669,13 @@ static void vr_stereo_init(VkDevice device, VmaAllocator allocator)
      * Hmd2 takes its 129 MiB (32 + 1 + 96) after this, at output start: leave it room (vr_log_free_dmem below) */
     vr_compute_eye_geom(vr_read_number(VR_EYE_SCALE_FLAG, VR_EYE_SCALE_DEFAULT, 1.0f, 1.5f));
     /* the eye buffer (one dedicated host-visible allocation, its mapping = GPU address, 256-byte aligned) and the
-     * landing marks (GPU-only, phase 0 -> phase 1). At scale > 1 a failed allocation retries once at scale 1.0. */
+     * landing marks (GPU-only, phase 0 -> phase 1). A failed allocation steps the scale down by 0.05 to 1.0: the
+     * largest that fits (1.25's 457 MiB did, 1.4's 573 MiB did not, console 2026-12-05). */
     VkDeviceSize eye_bytes = 0;
     VkBuffer eye = VK_NULL_HANDLE;
     void *mapped = nullptr;
     VmaAllocation eye_alloc = VK_NULL_HANDLE, land_alloc = VK_NULL_HANDLE;
-    for (int attempt = 0; ok && attempt < 2; attempt++)
+    while (ok)
     {
         eye_bytes = (VkDeviceSize)g_vr_eye_bytes * VR_EYES;
         flog(VR_LOG, "stereo: eye images %ux%u (scale %.2f), slot %llu MiB, %u slots = %llu MiB\n",
@@ -723,7 +724,7 @@ static void vr_stereo_init(VkDevice device, VmaAllocator allocator)
             ok = false;
             break;
         }
-        vr_compute_eye_geom(1.0f);
+        vr_compute_eye_geom(g_vr_eye_scale - 0.05f > 1.0f ? g_vr_eye_scale - 0.05f : 1.0f);
     }
     /* the guard bands, black once (the pass writes only the eye images): before, between and after the eyes of
      * every slot, flushed to memory for the GPU and Hmd2 */

@@ -254,11 +254,12 @@ images at any head angle, scale feels true in first person).
   round(1920·s) × round(2160·s) (multiples of 32 / 8), guard bands round(384·s); the source frame, TV buffers and
   VideoOut attribute stay 3840×2160, and Hmd2 accepts layer textures wider than the attribute (6336 at 1.25). The pass
   gets the geometry as one packed push word (the push block is at ps5vk's 128-byte limit); the largest disparity
-  (`-vr-cap`) is in scale-1 eye pixels, scaled with the eye. A failed allocation retries at 1.0. Results: 1.15 and
-  1.25 each "clearly sharper"; over 85 min at 1.15 our block +0.2 ms and no more Hmd2 catch-ups; 1.25 = 2400×2704,
-  457 MiB. The eye buffer is not taken from the direct-memory block the walk sees (252 MiB free before and after
-  it at every scale), so memory did not bind. ~1.4 matches the 4K source's own density at first-person FOV (960 px
-  per tangent unit); beyond that adds nothing.
+  (`-vr-cap`) is in scale-1 eye pixels, scaled with the eye. A failed allocation steps the scale down by 0.05 (to
+  1.0). Results: 1.15 and 1.25 each "clearly sharper"; over 85 min at 1.15 our block +0.2 ms and no more Hmd2
+  catch-ups; 1.25 = 2400×2704, 457 MiB. 1.4 (573 MiB) failed to allocate, though the direct-memory block the walk
+  sees showed 252 MiB free before and after the buffer at every scale: the eye buffer comes from elsewhere, with a
+  ceiling between 457 and 573 MiB. ~1.4 would match the 4K source's own density at first-person FOV (960 px per
+  tangent unit); beyond that adds nothing.
 - **10-bit eye layers** (default; `/data/gta6-fg-vr-8bit` opts out, read when the output starts): T# FORMAT 50
   (2_10_10_10_UNORM) and the pass packs R | G<<10 | B<<20 | 3<<30; guard bands are `0xc0000000`, black in both
   formats. Hmd2 takes the T# only with `RegisterBuffers2` (the per-frame SetParam layer has none): a live rewrite of
@@ -317,8 +318,9 @@ images at any head angle, scale feels true in first person).
     default is off until a fixed-spot A/B.
   - *Heavy views:* facing a downtown glass tower, the block GPU wait (GTA's next frame + ours) went 7–12 → 32 ms and
     half the refreshes had no new frame; facing away, none. VI-Patch entries from HSgod's unlocker, each its own
-    toggle: Low Volumetrics, No RT Shadows, Low BVH (5 min: catch-ups 2.8 → 0.7/s), Low RT GI (GI tier 1 → 0: with
-    PSSR off the settings struct at `*(*(0xe76f510)+8)` still holds `+0xc6c` = 1). Patch state is checked in the
+    toggle: Low Volumetrics, No RT Shadows, Low BVH (5 min: catch-ups 2.8 → 0.7/s). HSgod's `pro_rt_half` (GI tier
+    1 → 0 at its four readers; with PSSR off the settings struct at `*(*(0xe76f510)+8)` holds `+0xc6c` = 1) put
+    shimmering squares over the whole picture (in flat too; gone with it off): removed. Patch state is checked in the
     game's memory with the read-only inspector (the 1296p site was found unpatched once: 2560×1440 renders).
 
 ## 7. Risks and open questions
