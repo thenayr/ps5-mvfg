@@ -513,8 +513,8 @@ static void sensors_finish(void) {
 static int switch_is_normal(const char *sw) {
     static const char *const SAME[] = {"mvfg", "lsfg", "gens0", "gens1", "huddetect", "hudalways", "nostale", "nocut",
                                        "nohudmask", "lsfg-hdr", "stats", "nosuspend", "patches", "loader.txt",
-                                       "auto.txt", "auto.pid", "autoarm", "armed.pid", "events.txt", "sensors.txt",
-                                       "m2inj.txt"};
+                                       "loader-prev.txt", "auto.txt", "auto.pid", "autoarm", "armed.pid", "events.txt",
+                                       "sensors.txt", "m2inj.txt"};
     static const char *const START[] = {"flow", "patch-", "xml-"};
     for (size_t i = 0; i < sizeof(SAME) / sizeof(SAME[0]); i++)
         if (!strcmp(sw, SAME[i]))
