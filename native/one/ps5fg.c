@@ -51,7 +51,10 @@ int m3b3c_main(void);
 #define VA_STUB_END 0x8f6b000u                     /* m3b3c's threadblob starts here */
 #define VA_ALLOC_DATA 0xe7c7000u          /* m3b3c's alloc_shared */
 #define VA_EBOOT_END 0xe7c8000u
-#define VA_COUNT (VA_EBOOT_END - 8u)      /* the stub's call counter: the image's last 8 bytes, past both structs */
+/* the stubs' call counter: in the free .bss past the module's published upscaler inputs (mvview.inc MV_PUB_ADDR
+ * 0xe7c5500, 0xd8 bytes) and before reg_shared. Not the image's last 8 bytes: PS Patch System patches keep their data
+ * there (Weather cycle + menu, Prone, First person FOV use 0xe7c7fe8..0xe7c7ffc), and their writes hid the calls. */
+#define VA_COUNT 0xe7c5fe8u
 #define LOG_PATH "/data/ps5-fg-loader.txt"
 #define LOG_PREV "/data/ps5-fg-loader-prev.txt" /* the last report, kept when a new one starts (a crash before the module
                                                    * loaded leaves its code-area lines there) */
@@ -94,8 +97,8 @@ int m3b3c_main(void);
 #define WORLD_SAMPLES 10    /* in a row: 5 s of world */
 #define WORLD_MAX_S (30 * 60)
 
-_Static_assert(VA_REG_DATA + sizeof(struct reg_shared) <= VA_COUNT, "reg_shared overlaps the stub counter");
-_Static_assert(VA_ALLOC_DATA + sizeof(struct alloc_shared) <= VA_COUNT, "alloc_shared overlaps the stub counter");
+_Static_assert(0xe7c5500u + 0xd8u <= VA_COUNT && VA_COUNT + 8u <= VA_REG_DATA,
+               "the stub counter is not between the published inputs and reg_shared");
 #define STUB_LEN 21u /* lock inc [counter] (8) + movabs r11, orig (10) + jmp r11 (3) */
 _Static_assert(VA_STUB + STUB_LEN <= VA_STUB_PSSR && VA_STUB_PSSR + STUB_LEN <= VA_STUB_END,
                "stubs do not fit the cave gap");
