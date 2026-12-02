@@ -58,9 +58,10 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
 }
 
 #define UP_HOST_TEST 1
-static char g_dir[256], g_psp[300], g_ours[300], g_list[300], g_flag[300], g_allow[300];
+static char g_dir[256], g_psp[300], g_psp_set[300], g_ours[300], g_list[300], g_flag[300], g_allow[300];
 #define UP_ALLOW_WEATHER g_allow
 #define UP_PSP_XML g_psp
+#define UP_PSP_SETTINGS g_psp_set
 #define UP_DIR g_ours
 #define UP_LIST g_list
 #define UP_FLAG_PREFIX g_flag
@@ -488,11 +489,58 @@ static void test_apply(const char *repo_xml) {
         printf("note: could not remove %s\n", g_dir);
 }
 
+/* up_psp_ranges: the PS Patch System's switched-on entries, by its own hash. The three entries and their hashes are the
+ * console's (2026-12-08: xml_prospero/!_settings.xml beside the file it hashed): First person fceab323 and Weather cycle
+ * ead62af8 on, Weather fix cb2824a1 off. Its hash covers no lines, so these lines are made up. */
+#define PSP_META(name) "<Metadata Title=\"Grand Theft Auto VI\" Name=\"" name "\" AppVer=\"01.002.001\" AppElf=\"eboot.bin\">"
+static void test_psp_ranges(void) {
+    snprintf(g_dir, sizeof(g_dir), "/tmp/up-psp-XXXXXX");
+    if (!mkdtemp(g_dir)) {
+        CHECK(0, "mkdtemp");
+        return;
+    }
+    snprintf(g_psp, sizeof(g_psp), "%s/PPSA38500.xml", g_dir);
+    snprintf(g_psp_set, sizeof(g_psp_set), "%s/settings.xml", g_dir);
+    snprintf(g_ours, sizeof(g_ours), "%s/patches", g_dir);
+    snprintf(g_list, sizeof(g_list), "%s/list.txt", g_dir);
+    snprintf(g_flag, sizeof(g_flag), "%s/xml-", g_dir);
+    put(g_psp, "<Patch><TitleID><ID>PPSA38500</ID></TitleID>"
+               PSP_META("First person") "<PatchList>"
+               "<Line Type=\"bytes\" Address=\"0x093692e0\" Value=\"9090909090909090909090909090909090909090909090909090909090909090909090909090\"/>"
+               "</PatchList></Metadata>"
+               PSP_META("Weather cycle + menu (R3 + D-pad Left)") "<PatchList>"
+               "<Line Type=\"bytes\" Address=\"0x0936a000\" Value=\"c3c3\"/>"
+               "<Line Type=\"bytes\" Address=\"0x04373ef3\" Value=\"9090\"/>"
+               "<Line Type=\"bytes\" Address=\"0x0936a3ef\" Value=\"c3\"/>"
+               "</PatchList></Metadata>"
+               PSP_META("Weather fix") "<PatchList><Line Type=\"bytes\" Address=\"0x0936a400\" Value=\"c3\"/></PatchList></Metadata>"
+               "</Patch>");
+    put(g_psp_set, "<?xml version=\"1.0\"?>\n<Settings>\n  <Patch hash=\"cb2824a1\" enabled=\"false\" />\n"
+                   "  <Patch hash=\"fceab323\" enabled=\"true\" />\n  <Patch hash=\"ead62af8\" enabled=\"true\" />\n</Settings>\n");
+    up_load();
+    uint32_t va[8], len[8];
+    int n = up_psp_ranges(0x8f69300u, 0x8f6c000u, va, len, 8);
+    CHECK(n == 3, "PS Patch System ranges: %d (3 expected: First person's line across the start, Weather cycle's two)", n);
+    if (n == 3) {
+        CHECK(va[0] == 0x8f692e0u && len[0] == 38u, "First person %#x+%u", va[0], len[0]);
+        CHECK(va[1] == 0x8f6a000u && len[1] == 2u, "Weather cycle line 1 %#x+%u", va[1], len[1]);
+        CHECK(va[2] == 0x8f6a3efu && len[2] == 1u, "Weather cycle line 3 %#x+%u", va[2], len[2]);
+    }
+    /* no switches file: nothing of the PS Patch System's counts */
+    unlink(g_psp_set);
+    CHECK(up_psp_ranges(0x8f69300u, 0x8f6c000u, va, len, 8) == 0, "no switches file");
+    char cmd[400];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
+    if (system(cmd) != 0)
+        printf("note: could not remove %s\n", g_dir);
+}
+
 int main(int argc, char **argv) {
     const char *repo_xml = argc > 1 ? argv[1] : "patches/PPSA38500.xml";
     test_repo_xml(repo_xml);
     test_edges();
     test_apply(repo_xml);
+    test_psp_ranges();
     printf("%s (%d failure%s)\n", g_fail ? "FAIL" : "PASS", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
 }

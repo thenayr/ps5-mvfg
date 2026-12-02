@@ -35,6 +35,10 @@ static int one_cave_compute(pid_t pid, uintptr_t base) {
         const int nx = up_written_ranges(va, len, CL_MAX_EXTRA - ne);
         for (int i = 0; i < nx; i++)
             extra[ne].va = va[i], extra[ne].len = len[i], ne++;
+        /* and what the PS Patch System writes after us (user_patches.inc up_psp_ranges) */
+        const int np = up_psp_ranges(CL_LO, CL_HI, va, len, CL_MAX_EXTRA - ne);
+        for (int i = 0; i < np; i++)
+            extra[ne].va = va[i], extra[ne].len = len[i], ne++;
     }
     /* test switch /data/ps5-fg-test-cavemove: the launch hook's usual place counts as taken, so it moves as it does
      * around a baked-in mod - the moved hook can be tried on a console without one */

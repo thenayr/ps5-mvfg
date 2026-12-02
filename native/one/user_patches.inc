@@ -313,6 +313,98 @@ static int up_written_ranges(uint32_t *va, uint32_t *len, int cap) {
     return m;
 }
 
+/* The PS Patch System writes the entries switched on in its own page (its file, UP_PSP_XML, and its switches,
+ * UP_PSP_SETTINGS) into the game after our launch hook is in. Its code entries (VI-Patch's First person, Weather cycle,
+ * FOV, Prone, No clothing, ...) use the same text padding as ours, so frame generation's code must keep clear of them
+ * too: written over the launch hook, the game ends before it registers its display buffers (console 2026-12-08, the
+ * Weather cycle at 0x8f6a000..0x8f6a3f5, twice). Its switch is a hash of the entry (patch-server calc_hash): FNV-1a
+ * (signed chars, its stringid.h) of the folder, the file, the entry's Name, Title, AppElf and the AppVer item that
+ * matched the game, XOR'ed; an entry not in its switches file is off. */
+#ifndef UP_PSP_SETTINGS
+#define UP_PSP_SETTINGS "/data/user/patches/xml_prospero/!_settings.xml"
+#endif
+static uint32_t up_sid(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++)
+        h = 16777619u * (h ^ (uint32_t)(int32_t)(signed char)*s);
+    return h;
+}
+/* the AppVer item the PS Patch System matches this build by (UP_APPVER or "mask", the first in the list), or 0 */
+static int up_psp_ver(const char *appver, char *out, size_t cap) {
+    for (const char *s = appver; *s;) {
+        const char *e = s;
+        while (*e && *e != ',')
+            e++;
+        const char *a = s, *b = e;
+        while (a < b && (*a == ' ' || *a == '\t'))
+            a++;
+        while (b > a && (b[-1] == ' ' || b[-1] == '\t'))
+            b--;
+        const size_t n = (size_t)(b - a);
+        if (n < cap && ((n == strlen(UP_APPVER) && !memcmp(a, UP_APPVER, n)) || (n == 4 && !memcmp(a, "mask", 4)))) {
+            memcpy(out, a, n);
+            out[n] = 0;
+            return 1;
+        }
+        s = *e ? e + 1 : e;
+    }
+    return 0;
+}
+/* the lines of the PS Patch System's switched-on entries that touch [lo, hi), as VA ranges (cave.inc). Returns how many
+ * were filled; logs which entries they are. */
+static int up_psp_ranges(uint32_t lo, uint32_t hi, uint32_t *va, uint32_t *len, int cap) {
+    static char sw[64 * 1024];
+    const int fd = open(UP_PSP_SETTINGS, O_RDONLY);
+    if (fd < 0)
+        return 0; /* no switches file: nothing switched on there */
+    ssize_t got = read(fd, sw, sizeof(sw) - 1);
+    close(fd);
+    if (got <= 0)
+        return 0;
+    sw[got] = 0;
+    const char *psp = "xml_prospero/" TITLE_ID ".xml";
+    int f = 0;
+    while (f < up_nfiles && strcmp(up_files[f].name, psp) != 0)
+        f++;
+    if (f == up_nfiles)
+        return 0;
+    const char *buf = up_files[f].buf;
+    const size_t blen = up_files[f].len;
+    const uint32_t h_file = up_sid("xml_prospero") ^ up_sid(TITLE_ID ".xml");
+    static struct xp_entry e;
+    static struct xp_line l;
+    int m = 0;
+    size_t pos = 0;
+    while (m < cap && xp_next_entry(buf, blen, &pos, &e)) {
+        char ver[XP_SHORT_MAX], title[XP_NAME_MAX];
+        if (e.bad || strcmp(e.appelf, "eboot.bin") != 0 || !up_psp_ver(e.appver, ver, sizeof(ver)))
+            continue;
+        const char *t = buf + e.body; /* back to its <Metadata ...> tag for the Title */
+        while (t > buf && memcmp(t, "<Metadata", 9) != 0)
+            t--;
+        xp_attr_text(t, buf + e.body, "Title", title, sizeof(title));
+        const char *name = strcmp(e.name, "(no name)") ? e.name : "";
+        char key[32];
+        snprintf(key, sizeof(key), "hash=\"%08x\"", h_file ^ up_sid(name) ^ up_sid(title) ^ up_sid(e.appelf) ^ up_sid(ver));
+        const char *k = strstr(sw, key), *en = k ? strstr(k, "enabled=\"") : NULL, *close = k ? strchr(k, '>') : NULL;
+        if (!en || (close && en > close) || !strchr("tT1yY", en[9]) || !en[9])
+            continue;
+        size_t lp = e.body;
+        char lwhy[XP_WHY_MAX];
+        int here = 0, r = XP_LINE_NONE;
+        while (m < cap && (r = xp_entry_line(&e, buf, &lp, &l, lwhy, sizeof(lwhy))) == XP_LINE_OK)
+            if (l.addr >= GP_BASE && l.addr - GP_BASE < hi && l.addr - GP_BASE + l.len > lo) {
+                va[m] = l.addr - GP_BASE;
+                len[m] = l.len;
+                m++, here++;
+            }
+        if (here || r != XP_LINE_NONE)
+            out("code area: the PS Patch System writes \"%s\" after our launch hook: %d line(s) in the code area%s\n",
+                e.name, here, r != XP_LINE_NONE && m < cap ? " (some of its lines not understood here)" : "");
+    }
+    return m;
+}
+
 static void up_apply(pid_t pid, uintptr_t base, const int *gp_want) {
     if (!up_want)
         return;
